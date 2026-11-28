@@ -1,6 +1,6 @@
 """The full-screen views of the terminal chat, each opened over it and closed back to it:
 a picker (sessions, conversations, models), the settings (settings.SCHEMA, whatever the
-packages add), the packages (packages/describe.py, as harness install / remove / list),
+packages add), the packages (packages/describe.py, as the-harness install / remove / list),
 the libraries of what the agent learned (runtime/learning/learner.py) and the timeline
 (core/lanes.py: the GUI's lanes, as bars under an axis).
 
@@ -536,8 +536,7 @@ async def library_view(memory=None) -> None:
         lines = [f"{row['name']:<28} {row['entries']:>4} entries   version {row['version'][:12]}" for row in found]
         picked = await choose("Memory: this conversation's and the libraries'",
                               (["this conversation: what it saw and where, and its library"] if memory else []) + lines,
-                              text="" if found or memory else "No library yet: a run with [runtime.library] learn = "
-                                                              "\"on\" keeps what it learns there.")
+                              text="" if found or memory else "No library entries.")
         if picked is None:
             return
         if memory and picked == 0:
@@ -569,7 +568,8 @@ async def _rules(row, spec) -> list | None:
     from ..settings import SCHEMA
 
     rules = list(row["value"])
-    levels = list(getattr(SCHEMA[row["section"]].get("level"), "bounds", None) or ())
+    section_schema = SCHEMA.get(row["section"]) or {}
+    levels = list(getattr(section_schema.get("level"), "bounds", None) or ())
     picked = await choose(f"{row['setting']}: {row['about']}", [_rule(rule) for rule in rules] + ["+ add a rule"],
                           hint="Enter on a rule removes it · Esc back")
     if picked is None:
@@ -580,7 +580,7 @@ async def _rules(row, spec) -> list | None:
     if level is None:
         return None
     rule = {"level": levels[level]}
-    fields = {**(spec.fields or {}), **(spec.fields_when or {}).get(rule["level"], {})}
+    fields = {**(getattr(spec, "fields", None) or {}), **(getattr(spec, "fields_when", None) or {}).get(rule["level"], {})}
     while True:
         names = list(fields)
         labels = [f"{name}: {rule[name]}" if name in rule else name for name in names]

@@ -15,14 +15,19 @@ library.py, settings.py.
 
 Fixed text is English; what was said is shown as it was said."""
 import base64
+from http.client import IncompleteRead
 import json
 import mimetypes
 from pathlib import Path
+import queue as queue_mod
 import threading
 import time
+from urllib.error import HTTPError
 from urllib.parse import urlencode
 
 from ..core import format as formats
+from ..core.http import Preempted, RequestCancellation, open_url, read_sse
+from ..host.client import _refused
 from ..problems import Problem, lines as problem_lines
 from . import control
 
@@ -41,6 +46,10 @@ HISTORY = 40
 POLL = 0.5
 FAST = 0.25
 LOOK = 2.0
+SSE_TIMEOUT = 25.0
+RETRY_SECONDS = 0.2
+RETRY_LIMIT = 2.0
+_UNSET = object()
 
 
 class Client:
@@ -68,6 +77,9 @@ class AgentChat:
         self.client = Client(host, identity["id"])
         self.title = title or ("Main conversation" if chat == "main" else chat)
         self.mode = None
+        self.model = None
+        self.effort = None
+        self.model_options = None
         self.meta = {}
         self.status = "IDLE"
         self.life = {}
@@ -92,22 +104,153 @@ class AgentChat:
             return False
         changed = False
         new_title = meta.get("title")
-        if new_title and new_title != self.title and self.chat != "main":
+        if new_title and str(new_title) != self.title:
             self.title = str(new_title)
             changed = True
         new_mode = meta.get("mode")
         if new_mode != self.mode:
             self.mode = new_mode
             changed = True
+        new_model = meta.get("model")
+        if new_model != self.model:
+            self.model = new_model
+            changed = True
+        new_effort = meta.get("effort")
+        if new_effort != self.effort:
+            self.effort = new_effort
+            changed = True
+        raw_options = meta.get("model_options")
+        new_options = dict(raw_options) if isinstance(raw_options, dict) and raw_options else None
+        if new_options != self.model_options:
+            self.model_options = new_options
+            changed = True
         if meta != self.meta:
             self.meta = dict(meta)
         return changed
 
+    def _meta_record(self) -> dict:
+        return {"event": "meta_now", "meta": dict(self.meta), "title": self.title, "mode": self.mode,
+                "model": self.model, "effort": self.effort, "model_options": self.model_options,
+                "agent_chat": self.chat}
+
+    def _can_stream(self) -> bool:
+        if callable(getattr(self.host, "stream", None)):
+            return True
+        return bool(getattr(self.host, "url", None) and getattr(self.host, "token", None))
+
+    def _open_stream(self, after: int, cancellation):
+        query = urlencode({"identity": self.identity["id"], "chat": self.chat, "after": int(after), "slim": 1})
+        path = f"/api/agent/stream?{query}"
+        custom = getattr(self.host, "stream", None)
+        if callable(custom):
+            return custom(path)
+        url = getattr(self.host, "url", None)
+        token = getattr(self.host, "token", None)
+        if not url or not token:
+            return None
+        return open_url(
+            f"{str(url).rstrip('/')}{path}",
+            headers={"X-Session-API-Key": str(token)},
+            timeout=SSE_TIMEOUT,
+            cancellation=cancellation,
+        )
+
+    def _apply_frame(self, payload: dict, cursor: list):
+        """Apply one atomic /api/agent/stream `event: chat` payload."""
+        saw_turn_end = False
+        for row in payload.get("records") or ():
+            seq = int(row.get("seq") or 0)
+            if seq and seq <= cursor[0]:
+                continue
+            if seq:
+                cursor[0] = seq
+            ev = row.get("event")
+            if ev == "approval":
+                self._approval(row)
+            elif ev == "turn_started":
+                self.status = "RUNNING"
+            elif ev in ("reply", "done", "error", "asleep", "spending_limit", "deferred", "interrupted"):
+                saw_turn_end = True
+            yield {**row, "agent_chat": self.chat}
+        if self._sync_meta(payload.get("meta")):
+            yield self._meta_record()
+        now = control.live(payload)
+        if now != self.live:
+            self.live = now
+            yield {"event": "live_now", "live": now, "agent_chat": self.chat}
+        used = control.context(payload)
+        if used is not None and used != self.context:
+            self.context = used
+            yield {"event": "context_now", "context": used, "agent_chat": self.chat}
+        raw_queue = payload.get("queue")
+        if isinstance(raw_queue, dict):
+            found = control._queue(raw_queue, self.chat)
+            if found != self.queue:
+                self.queue = found
+                yield {"event": "queue_now", "queue": found, "agent_chat": self.chat}
+        if "busy" in payload or isinstance(raw_queue, dict):
+            is_busy = bool(payload.get("busy")) or bool(self.queue.get("running"))
+            status = "RUNNING" if is_busy else "IDLE"
+            if status != self.status or (saw_turn_end and is_busy):
+                self.status = status
+                yield {"event": "agent_state", "status": status, "agent_chat": self.chat, "busy": is_busy}
+
+    def _sse_reader(self, cursor: list, events, stop, sse_stop, cancel_holder: list):
+        delay = RETRY_SECONDS
+        while not stop.is_set() and not sse_stop.is_set():
+            cancel = RequestCancellation()
+            cancel_holder[0] = cancel
+            if stop.is_set() or sse_stop.is_set():
+                return
+            try:
+                stream = self._open_stream(cursor[0], cancel)
+                if stream is None:
+                    events.put(("fallback", None))
+                    return
+                enter = getattr(stream, "__enter__", None)
+                if callable(enter):
+                    with stream as response:
+                        for event, data in read_sse(response):
+                            if stop.is_set() or sse_stop.is_set():
+                                return
+                            delay = RETRY_SECONDS
+                            if event == "chat" and data:
+                                payload = json.loads(data)
+                                if isinstance(payload, dict):
+                                    events.put(("frame", payload))
+                else:
+                    for event, data in read_sse(stream):
+                        if stop.is_set() or sse_stop.is_set():
+                            return
+                        delay = RETRY_SECONDS
+                        if event == "chat" and data:
+                            payload = json.loads(data)
+                            if isinstance(payload, dict):
+                                events.put(("frame", payload))
+            except HTTPError as error:
+                refused = _refused(error)
+                if getattr(error, "code", None) == 404 or control.missing(refused):
+                    events.put(("fallback", None))
+                    return
+            except Problem as error:
+                if control.missing(error):
+                    events.put(("fallback", None))
+                    return
+            except (OSError, IncompleteRead, Preempted, ValueError):
+                if stop.is_set() or sse_stop.is_set():
+                    return
+            if stop.is_set() or sse_stop.is_set():
+                return
+            stop.wait(delay)
+            delay = min(delay * 2, RETRY_LIMIT)
+
     def records(self, stop):
-        """Its record from the last HISTORY shown records on, then as it grows; every LOOK seconds
-        the life (working, spending) and the other chats (a notice for what is new there)."""
-        initial = self.client.get("chat", chat=self.chat, after=0)
-        self._sync_meta(initial.get("meta"))
+        """Its record from the last HISTORY shown records on, then as it grows via
+        /api/agent/stream SSE (falling back cleanly to HTTP polling when unavailable);
+        every LOOK seconds refreshes life (spending) and cross-chat notices."""
+        initial = self.client.get("chat", chat=self.chat, after=0, all=1, slim=1)
+        if self._sync_meta(initial.get("meta")):
+            yield self._meta_record()
         rows = initial["records"]
         try:
             self.client.post("opened", {"chat": self.chat})
@@ -123,33 +266,82 @@ class AgentChat:
         shown = [row for row in rows if row["seq"] >= first]
         # What still waits for the owner, however far back it was asked.
         shown = [row for row in self.pending.values() if row not in shown] + shown
-        for row in shown:
-            yield {**row, "agent_chat": self.chat, "history": True}
-        seen, looked = {}, 0.0
-        first = True
+        last_shown_idx = max((idx for idx, row in enumerate(shown) if row.get("event") not in QUIET), default=-1)
+        for idx, row in enumerate(shown):
+            extra = {"agent_chat": self.chat, "history": True}
+            if row.get("event") == "interrupted" and idx == last_shown_idx:
+                extra["is_latest"] = True
+            yield {**row, **extra}
+        seen, looked, first = {}, 0.0, True
+        cursor = [after]
+        if self._can_stream() and not stop.is_set():
+            events = queue_mod.Queue()
+            sse_stop = threading.Event()
+            cancel_holder = [None]
+            sse_received = False
+            fallback = False
+            reader = threading.Thread(
+                target=self._sse_reader,
+                args=(cursor, events, stop, sse_stop, cancel_holder),
+                daemon=True,
+            )
+            reader.start()
+            try:
+                while not stop.is_set():
+                    now = time.monotonic()
+                    if now - looked >= LOOK:
+                        looked = now
+                        yield from self._look(seen, first, update_status=not sse_received)
+                        first = False
+                        continue
+                    wait_s = min(0.2, max(0.01, LOOK - (now - looked)))
+                    try:
+                        kind, payload = events.get(timeout=wait_s)
+                    except queue_mod.Empty:
+                        continue
+                    if kind == "fallback":
+                        fallback = True
+                        break
+                    if kind == "frame":
+                        sse_received = True
+                        yield from self._apply_frame(payload, cursor)
+            finally:
+                sse_stop.set()
+                cancel = cancel_holder[0]
+                if cancel is not None:
+                    cancel.cancel()
+            if not fallback or stop.is_set():
+                return
+        after = cursor[0]
         while not stop.is_set():
             if time.monotonic() - looked > LOOK:
                 looked = time.monotonic()
                 yield from self._look(seen, first)
                 first = False
-            answer = self.client.get("chat", chat=self.chat, after=after)
+            answer = self.client.get("chat", chat=self.chat, after=after, slim=1)
+            saw_turn_end = False
             for row in answer["records"]:
-                after = max(after, int(row.get("seq") or 0))
+                seq = int(row.get("seq") or 0)
+                if seq and seq <= after:
+                    continue
+                if seq:
+                    after = seq
                 if row.get("event") == "approval":
                     self._approval(row)
                 if row.get("event") == "turn_started":
                     self.status = "RUNNING"
+                elif row.get("event") in ("reply", "done", "error", "asleep", "spending_limit", "deferred", "interrupted"):
+                    saw_turn_end = True
                 yield {**row, "agent_chat": self.chat}
-            yield from self._control(answer)
+            yield from self._control(answer, saw_turn_end=saw_turn_end)
             self.wake.wait(FAST if self.status == "RUNNING" or self.live or self.queue["queued"] else POLL)
             self.wake.clear()
 
-    def _control(self, answer):
+    def _control(self, answer, *, saw_turn_end: bool = False):
         """What the host's conversation control says now, as records when it changed: the
         reply being written, and what waits in the queue."""
         if self._sync_meta(answer.get("meta")):
-            yield {"event": "meta_now", "meta": dict(self.meta), "title": self.title, "mode": self.mode,
-                   "agent_chat": self.chat}
+            yield self._meta_record()
         now = control.live(answer)
         if now != self.live:
             self.live = now
@@ -163,18 +355,21 @@ class AgentChat:
         try:
             found = control.queue(self.client, self.chat)
         except Problem as error:
-            if not control.missing(error):
-                raise
-            self.controls = False  # a host from before it had a queue to show
+            if control.missing(error):
+                self.controls = False  # explicit "no such route": host predates queue route
+            return
+        except Exception:
             return
         before, self.queue = self.queue, found
         if found != before:
             yield {"event": "queue_now", "queue": found, "agent_chat": self.chat}
         # A turn runs from when the queue names it until it no longer does (a little after
         # its reply: the turn's own bookkeeping comes last).
-        if bool(found["running"]) != bool(before["running"]):
-            self.status = "RUNNING" if found["running"] else "IDLE"
-            yield {"event": "agent_state", "status": self.status, "agent_chat": self.chat}
+        running = bool(found["running"])
+        target = "RUNNING" if running else "IDLE"
+        if running != bool(before["running"]) or target != self.status or (saw_turn_end and running):
+            self.status = target
+            yield {"event": "agent_state", "status": self.status, "agent_chat": self.chat, "busy": running}
 
     def nudge(self):
         """Read the record again now (something was just said or changed)."""
@@ -186,17 +381,18 @@ class AgentChat:
         else:
             self.pending.pop(row.get("code"), None)
 
-    def _look(self, seen, first):
+    def _look(self, seen, first, *, update_status: bool = True):
         try:
             self.life = self.client.get("life")
             listed = self.client.get("chats")["chats"]
         except Exception:
             return
-        busy = self.chat in (self.life.get("busy") or [])
-        status = "RUNNING" if busy else "IDLE"
-        if status != self.status:
-            self.status = status
-            yield {"event": "agent_state", "status": status, "agent_chat": self.chat}
+        if update_status:
+            busy = self.chat in (self.life.get("busy") or [])
+            status = "RUNNING" if busy else "IDLE"
+            if status != self.status:
+                self.status = status
+                yield {"event": "agent_state", "status": status, "agent_chat": self.chat, "busy": busy}
         if first:
             # What waits elsewhere when the chat opens: one line.
             marked = [f"{row['title']} {row['unread']} new" for row in listed
@@ -234,30 +430,83 @@ class AgentChat:
         return answer
 
     def send(self, text, files=()):
-        uploaded, fallback = [], []
+        uploaded = []
         for raw in files or ():
             path = Path(str(raw)).expanduser()
             if not path.is_file():
-                fallback.append(str(raw))
-                continue
+                raise Problem(f"attachment not found: {path}", "check the file path and try again",
+                              code="attachment_missing")
             try:
                 encoded = base64.b64encode(path.read_bytes()).decode("ascii")
-                mime = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+            except OSError as error:
+                raise Problem(f"could not read attachment {path.name}: {error}",
+                              "check file permissions and try again", code="attachment_read") from None
+            mime = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+            try:
                 res = self.client.post("attach", {"chat": self.chat, "name": path.name, "type": mime, "data": encoded})
-                if isinstance(res, dict) and res.get("id"):
-                    uploaded.append(res["id"])
-                else:
-                    fallback.append(str(raw))
-            except Exception:
-                fallback.append(str(raw))
-        return self.say(message(text, fallback), files=uploaded)
+            except Problem:
+                raise
+            except Exception as error:
+                raise Problem(f"failed to upload attachment {path.name}: {error}",
+                              "try sending again", code="attachment_upload") from None
+            if not (isinstance(res, dict) and res.get("id")):
+                raise Problem(f"failed to upload attachment {path.name}: host returned no attachment id",
+                              "try sending again", code="attachment_upload")
+            uploaded.append(res["id"])
+        return self.say(text, files=uploaded)
+
+    def set_model(self, model=_UNSET, *, reasoning_effort=_UNSET, effort=_UNSET, model_options=_UNSET):
+        """Update this chat's model, effort, and/or model_options via POST /api/agent/chats."""
+        next_model = self.model if model is _UNSET else (model or None)
+        if effort is not _UNSET:
+            next_effort = effort or None
+        elif reasoning_effort is not _UNSET:
+            next_effort = reasoning_effort or None
+        else:
+            next_effort = self.effort
+        next_options = self.model_options if model_options is _UNSET else (
+            dict(model_options) if isinstance(model_options, dict) and model_options else None
+        )
+        body = {"action": "model", "chat": self.chat, "model": next_model, "effort": next_effort}
+        if next_options:
+            body["model_options"] = next_options
+        answer = self.client.post("chats", body)
+        self.model = next_model
+        self.effort = next_effort
+        self.model_options = next_options
+        if isinstance(self.meta, dict):
+            self.meta = {**self.meta, "model": next_model, "effort": next_effort, "model_options": next_options}
+        self.nudge()
+        return answer
+
+    def worktree_status(self) -> dict:
+        return self.client.get("worktree", chat=self.chat, action="status")
+
+    def worktree_list(self, place: str | None = None) -> dict:
+        return self.client.get("worktree", chat=self.chat, action="list", place=place)
+
+    def merge_worktree(self) -> dict:
+        answer = self.client.post("worktree", {"chat": self.chat, "action": "merge"})
+        self.nudge()
+        return answer
+
+    def discard_worktree(self) -> dict:
+        answer = self.client.post("worktree", {"chat": self.chat, "action": "discard"})
+        self.nudge()
+        return answer
 
     def confirm(self, accept=True, reason=None, request_id=None, remember=None):
         code = request_id or (next(iter(self.pending)) if len(self.pending) == 1 else None)
         if code is None:
             raise ValueError("nothing waits for your approval here" if not self.pending else
                              "several requests wait: answer the one shown, or say its code (A7 approve)")
-        scope = "session" if remember == "session" else "once"
+        raw_scope = str(remember or "").strip().lower()
+        if raw_scope in ("", "once", "step"):
+            scope = "once"
+        elif raw_scope in ("session", "always", "app"):
+            scope = raw_scope
+        else:
+            raise ValueError(f"unknown approval scope {remember!r}: use once, session, or always")
         answer = self.client.post("approvals", {"code": code, "accept": bool(accept), "reason": reason or "",
                                                 "scope": scope})
         self.pending.pop(code, None)
@@ -305,6 +554,20 @@ def _text(value, limit=160) -> str:
     return " ".join(str(value or "").split())[:limit]
 
 
+def _file_badges(files) -> str:
+    badges = []
+    for item in files or ():
+        if isinstance(item, dict):
+            label = str(item.get("name") or item.get("id") or "file")
+            mime = str(item.get("mime") or item.get("type") or "")
+            prefix = "image" if mime.startswith("image/") else "file"
+        else:
+            label = Path(str(item)).name or str(item)
+            prefix = "file"
+        badges.append(f"[{prefix}: {label}]")
+    return " ".join(badges)
+
+
 def notice(title, records):
     """One "—" line about what is new in another chat, or None: what needs the owner first."""
     shown = [r for r in records if r.get("event") not in QUIET]
@@ -335,6 +598,21 @@ def notice(title, records):
     return None
 
 
+def artifact_lines(record: dict, *, awaiting_approval: bool | None = None) -> list:
+    """Format one artifact turn-footer entry."""
+    name = str(record.get("name") or "artifact.md")
+    title = str(record.get("title") or name)
+    summary = _text(record.get("summary"), 120)
+    awaiting = bool(record.get("request_approval")) if awaiting_approval is None else bool(awaiting_approval)
+    suffix = " · awaiting approval" if awaiting else ""
+    out = [(f"📄 artifact  {title} ({name}){suffix}", "cyan")]
+    if summary:
+        out.append((f"  {summary}", "dim"))
+    hint = f"  /artifacts {name} to review & approve" if awaiting else f"  /artifacts {name} to read"
+    out.append((hint, "dim"))
+    return out
+
+
 def lines(record) -> list:
     """A record of a chat as (text, style) lines; ("", "answer", text) for a reply in Markdown."""
     kind = record.get("event")
@@ -345,7 +623,10 @@ def lines(record) -> list:
                  record.get("style") or "dim")]
     if kind == "user":
         channel = f"  ({record['channel']})" if record.get("channel") else ""
-        return [(f"› {record.get('text')}{channel}", "bold")]
+        text = str(record.get("text") or "")
+        badges = _file_badges(record.get("files"))
+        attached = (("  " if text else "") + badges) if badges else ""
+        return [(f"› {text}{attached}{channel}", "bold")]
     if kind == "reply":
         return [("answer", str(record.get("text") or ""))]
     if kind == "action":
@@ -398,8 +679,9 @@ def lines(record) -> list:
         return [(f"  {record.get('code')} {state}" + (f" · {record['reason']}" if record.get("reason") and
                                                      record.get("reason") != state else ""), "dim")]
     if kind in ("asleep", "spending_limit"):
-        return [("— today's limit is reached: you still get answers; everything else waits for 0:00; reactions "
-                 "keep running.", "#ff8700"), (f"  {record.get('fix') or '/usage raise DOLLARS raises today' + chr(39) + 's limit'}", "dim")]
+        return [("— today's limit is reached: you still get answers; everything else waits until budget replenishes; "
+                 "reactions keep running.", "#ff8700"),
+                (f"  {record.get('fix') or '/usage raise DOLLARS raises today' + chr(39) + 's limit'}", "dim")]
     if kind == "awake":
         return [(f"— awake: {record.get('reason') or ''}", "dim")]
     if kind == "summary":
@@ -427,41 +709,48 @@ def lines(record) -> list:
         first, *rest = problem_lines(Problem.of(record, str(record.get("error") or "the turn failed")))
         return [(first, "red"), *[(f"  {line}", "dim") for line in rest]]
     if kind == "artifact":
-        name = str(record.get("name") or "artifact.md")
-        title = str(record.get("title") or name)
-        summary = _text(record.get("summary"), 120)
-        suffix = " · awaiting approval" if record.get("request_approval") else ""
-        out = [(f"📄 artifact  {title} ({name}){suffix}", "cyan")]
-        if summary:
-            out.append((f"  {summary}", "dim"))
-        out.append((f"  /artifacts {name} to read", "dim"))
-        return out
+        return artifact_lines(record)
     if kind == "task_step":
         step_kind = record.get("kind") or "status"
+        sec = record.get("seconds")
+        dur = f" · {float(sec):.1f}s" if isinstance(sec, (int, float)) and sec >= 0 else ""
         if step_kind == "think":
-            return []
+            if record.get("history"):
+                return []
+            call = record.get("call")
+            model = str(record.get("model") or "").rsplit("/", 1)[-1]
+            parts = [f"Thinking #{call}" if call is not None else "Thinking"]
+            if model:
+                parts.append(model)
+            return [(f"  · {' · '.join(parts)}{dur}", "dim")]
         if step_kind == "cell":
             num = f"#{record['number']} " if record.get("number") is not None else ""
             code = _text(record.get("code") or "run cell", 90)
             ok = record.get("status") in (None, "ok", "finished")
-            return [(f"  {'✓' if ok else '✗'} {num}{code}", "dim" if ok else "red")]
+            return [(f"  {'✓' if ok else '✗'} {num}{code}{dur}", "dim" if ok else "red")]
         if step_kind == "skill":
             ok = record.get("ok") is not False
             label = _text(_skill_label(record), 120)
-            dur = _fmt_step_duration(record)
-            dur_str = f" ({dur})" if dur else ""
+            skill_dur = _fmt_step_duration(record)
+            dur_str = f" ({skill_dur})" if skill_dur else ""
             hint = _skill_failure_hint(record, label) if not ok else ""
             hint_str = f" — {hint}" if hint else ""
             return [(f"  {'✓' if ok else '✗'} {label}{dur_str}{hint_str}", "dim" if ok else "red")]
         if step_kind == "error":
             return [(f"  ✗ {_text(record.get('label') or 'error', 100)}", "red")]
         label = _text(record.get("label"), 90)
-        return [(f"  · {label}", "dim")] if label else []
+        return [(f"  · {label}{dur}", "dim")] if label else []
     if kind == "interrupted":
         # What it had written when it was stopped stays on the screen (it is not what the model is told).
         why = _text(record.get("reason"), 120)
         written = [("answer", str(record["text"]))] if record.get("text") else []
-        tail = " · Send \"Continue\" to resume from checkpoint" if record.get("resumable_run") else " · What should it do instead?"
+        historical = bool(record.get("history")) and not bool(record.get("is_latest"))
+        if historical:
+            tail = ""
+        elif record.get("resumable_run"):
+            tail = ' · Send "Continue" to resume from checkpoint'
+        else:
+            tail = " · What should it do instead?"
         return [*written, ("⎿  Interrupted" + (f" ({why})" if why and why != "stopped" else "") + tail, "dim")]
     if kind == "compacted" and not record.get("history"):
         count = record.get("messages")
@@ -675,7 +964,8 @@ def details(records) -> list:
         rest = []
         if kind == "user":
             first, *rest = str(record.get("text") or "").splitlines() or [""]
-            head = f"› {first}"
+            badges = _file_badges(record.get("files"))
+            head = f"› {first}" + (f"  {badges}" if badges else "")
         elif kind == "turn_started":
             head = f"turn started ({record.get('whose') or 'owner'})"
         elif kind == "model_request":

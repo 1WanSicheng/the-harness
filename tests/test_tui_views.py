@@ -268,7 +268,7 @@ class LibraryTests(unittest.TestCase):
                    "memory": {"prs": {"text": "pull requests in English", "scope": "private", "updated": "1"}}}
         rows, headers, items = library.listing(learned, {"nodes": [{"name": "safety", "children": 2}, {"name": "ping"}]})
         self.assertEqual([rows[index] for index in headers], ["skills", "tree of reactions", "memory",
-                                                              "shared libraries (read only)"])
+                                                              "rules", "shared libraries (read only)"])
         text = "\n".join(rows)
         self.assertRegex(text, r"tidy-notes +own test +3 uses +main · .*\(record expired\)")
         self.assertRegex(text, r"old-way +archived +9 uses")
@@ -286,6 +286,65 @@ class LibraryTests(unittest.TestCase):
                                             {"name": "ping", "about": "ping -> pong", "evidence": "owner", "enabled": False}]})
         self.assertRegex(rows[0], r"^• 1\. ▸ safety +2 nodes$")
         self.assertRegex(rows[1], r"^  2\.   ping -> pong +added by owner \(disabled\)$")
+
+    def test_empty_extension_slots_and_gates_render_as_folders_and_multi_level_count_matches_builtin(self):
+        import tempfile
+        from pathlib import Path
+        from types import SimpleNamespace
+        from harness_agent.reactions import BUILTIN, Tree
+
+        # Empty extension slot and empty gate both render as folders, never as leaf rules
+        rows = library.tree_rows({"nodes": [
+            {"name": "learned_reactive", "about": "Learned reactive", "do": None, "slot": True, "children": 0},
+            {"name": "empty_gate", "about": "Empty gate", "do": None, "slot": False, "children": 0},
+            {"name": "leaf", "about": "Leaf rule", "do": {"reply": "ok"}, "slot": False, "children": 0, "evidence": "builtin"},
+        ]})
+        self.assertRegex(rows[0], r"^  1\. ▸ Learned reactive +extension slot$")
+        self.assertRegex(rows[1], r"^  2\. ▸ Empty gate +0 nodes$")
+        self.assertRegex(rows[2], r"^  3\.   Leaf rule +built in$")
+
+        # Multi-level nested tree count (depth 0 -> 1 -> 2 -> 3) AND real builtin T_0 tree (21 nodes)
+        nested = {"nodes": [
+            {"name": "root_gate", "do": None, "children": [
+                {"name": "mid_gate", "do": None, "children": [
+                    {"name": "deep_leaf_1", "do": {"x": 1}, "children": []},
+                    {"name": "deep_leaf_2", "do": {"x": 2}, "children": []},
+                ]},
+            ]},
+            {"name": "top_leaf", "do": {"y": 1}, "children": []},
+        ]}
+        listed, _, _ = library.listing({"skills": [], "memory": {}}, nested)
+        self.assertRegex("\n".join(listed), r"▸ root +5 nodes")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tree = Tree(SimpleNamespace(directory=Path(tmp)))
+            rows_full, _, _ = library.listing({"skills": [], "memory": {}}, tree.full())
+            rows_lvl, _, _ = library.listing({"skills": [], "memory": {}}, tree.level())
+        expected = len(BUILTIN)
+        self.assertRegex("\n".join(rows_full), rf"▸ root +{expected} nodes")
+        self.assertRegex("\n".join(rows_lvl), rf"▸ root +{expected} nodes")
+
+    def test_tree_view_opens_empty_slot_and_gate_folders_on_enter(self):
+        visited = []
+        levels = {
+            "": {"path": [], "nodes": [
+                {"name": "learned_reactive", "about": "Learned reactive", "do": None, "slot": True, "children": 0},
+                {"name": "empty_gate", "about": "Empty gate", "do": None, "slot": False, "children": 0},
+            ]},
+            "learned_reactive": {"path": ["learned_reactive"], "nodes": []},
+            "empty_gate": {"path": ["empty_gate"], "nodes": []},
+        }
+
+        class TreeClient:
+            def get(self, name, **query):
+                visited.append(query.get("path"))
+                return levels[query.get("path", "")]
+
+        picks = iter([("enter", 0), ("left", None), ("enter", 1), None])
+        with mock.patch.object(views, "browse", side_effect=picks),                 mock.patch.object(views, "read", new=mock.AsyncMock()) as read_leaf:
+            asyncio.run(library.tree_view(TreeClient()))
+        self.assertEqual(visited, ["", "learned_reactive", "", "empty_gate"])
+        read_leaf.assert_not_awaited()
 
     def test_what_a_stopped_reply_had_written_stays_and_a_failure_says_its_fix(self):
         stopped = life_view.lines({"event": "interrupted", "reason": "stopped", "text": "Half an answer"})

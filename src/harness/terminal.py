@@ -1,7 +1,7 @@
-"""A conversation's records as lines for a terminal (harness run, harness replay, a session's
+"""A conversation's records as lines for a terminal (the-harness run, the-harness replay, a session's
 last lines), each after the path of its lane on the timeline (core/lanes.py: model, e0,
 e0/e2, env); and the commands the user gives a conversation, one table for the terminal
-chat (tui/) and harness run rpc.
+chat (tui/) and the-harness run rpc.
 
 The commands carry the names people know from Claude Code (its commands page), with its
 aliases, and Hermes's names for what Claude Code does not have (its slash-commands page):
@@ -17,7 +17,7 @@ class Command(NamedTuple):
     """A word the user gives a conversation: its `method`, called with `fixed` and the values
     for `takes` (a terminal gives the words after it to the first); `words`, `note`: its help;
     `aliases`: other words for it. One without a method is the terminal chat's own
-    (tui/commands.py do_<name>). A `hidden` one is a word of harness run rpc only: the chat
+    (tui/commands.py do_<name>). A `hidden` one is a word of the-harness run rpc only: the chat
     neither lists it nor takes it (an alias of the same name wins there)."""
 
     method: str = ""
@@ -29,7 +29,7 @@ class Command(NamedTuple):
     hidden: bool = False
 
 
-# The commands, the same in the terminal chat (/stop, ...) and harness run rpc
+# The commands, the same in the terminal chat (/stop, ...) and the-harness run rpc
 # ({"type": "pause"}, those with a method).
 COMMANDS = {
     "help": Command(note="Show help and available commands"),
@@ -74,13 +74,15 @@ COMMANDS = {
                                    "Alacritty or Zed"),
     "memory": Command(words="[N]", aliases=("instructions",),
                       note="The instruction files (AGENTS.md) and what it remembers; N: open that file"),
+    "rules": Command(words="[name]", note="View global, project, and persona rules"),
+    "customizations": Command(note="Library, skills, memory, rules, and MCP"),
     "skills": Command(words="[sources]", note="The skills it has: each is also a command, /name; sources: where "
                                              "skills come from"),
     "library": Command(note="What it learned: an identity's skills, its tree of reactions and its memory; this "
                             "conversation's memory and each library's entries"),
     "agents": Command(words="[on]", note="The sub-agents of this conversation: open one, stop one; on: let it "
                                          "start them"),
-    "init": Command(note="Have the agent write the project's AGENTS.md, or suggest improvements to the one there"),
+    "init": Command(words="[guidance]", note="Scan the project and create or refine AGENTS.md"),
     "diff": Command(note="Review uncommitted changes of this project or coding session"),
     "copy": Command(words="[N]", note="Copy the last response to the clipboard (N: the Nth latest)"),
     "export": Command(words="[filename]", note="Export this conversation as plain text: to the file, or pick"),
@@ -104,10 +106,8 @@ COMMANDS = {
                         note="The installed packages and the registry's: install, update, turn off, remove"),
     "experiment": Command(words="<name> [task [seed]] [-- instruction]",
                           note="A conversation of an experiment's task on its worker (the eval package's)"),
-    "learn": Command(words="[minutes] [for what]", note="A new conversation that learns this environment instead of "
-                                                         "doing a task (default: the settings' minutes); during it, where "
-                                                         "it stands. (Not Hermes's /learn, which writes a skill from "
-                                                         "what you point it at: here, ask it to.)"),
+    "learn": Command(words="[minutes | topic]",
+                     note="Persist lessons or skills in this chat, or with minutes start an environment-learning run"),
     "stop": Command(aliases=("pause", "cancel"), note="Stop the turn that runs and keep what it did, as Esc does"),
     "queue": Command(words="[text | list | edit N text | rm N | clear]", aliases=("q",),
                      note="Queue a message for its next turn; list, change or drop what is queued"),
@@ -117,7 +117,8 @@ COMMANDS = {
     "terminal": Command("terminal_input", takes=("text",), words="<text>", note="Send raw input to an external "
                                                                                 "agent's terminal"),
     "answer": Command(words="<request-id> <json>", note="Answer the agent's form, or decline with null"),
-    "merge": Command(note="Fast-forward to a closed coding session's committed work"),
+    "merge": Command(words="[status | merge | discard]",
+                     note="Inspect, merge, or discard a git worktree (or merge a coding session)"),
     "handoff": Command(words="<agent> <context>", note="Start a new agent with the context you supply. (Not "
                                                         "Hermes's /handoff, which moves a session to a channel.)"),
     "import": Command(words="<provider> <file>", note="Open a native session transcript of another agent read-only"),
@@ -128,7 +129,7 @@ COMMANDS = {
                     aliases=("reject",)),
     "end": Command("close", note="End the conversation; the evaluator scores an episode"),
     "exit": Command(aliases=("quit", "detach"), note="Leave the chat; what runs goes on in the background"),
-    # Words of harness run rpc that the chat says otherwise (/stop; a message goes on after a stop).
+    # Words of the-harness run rpc that the chat says otherwise (/stop; a message goes on after a stop).
     "pause": Command("pause", note="stop at the next step", hidden=True),
     "cancel": Command("cancel", note="end the turn that runs; the conversation waits for the next message",
                       hidden=True),
