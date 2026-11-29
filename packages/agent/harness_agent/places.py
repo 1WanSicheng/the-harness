@@ -46,7 +46,7 @@ KINDS = ("space", "folder", "ssh", "browser", "desktop")
 # Environments with one body: one chat at a time.
 SINGLE_BODY = ("desktop",)
 PROACTIVE = ("off", "learn", "do")
-DEFAULT_PROACTIVE = {"folder": "do", "ssh": "do", "browser": "do", "desktop": "learn", "space": "off"}
+DEFAULT_PROACTIVE = {"folder": "learn", "ssh": "learn", "browser": "learn", "desktop": "learn", "space": "off"}
 # A folder's files are looked at this often on fallback polling; a change is told once nothing changed for QUIET.
 LOOK_SECONDS, QUIET_SECONDS = 3.0, 2.0
 IGNORED = frozenset({
@@ -749,9 +749,41 @@ class FolderPlace(Place):
             # Where the check stands when it is connected (or the life starts again).
             threading.Thread(target=self.check, name=f"check-{self.id}", daemon=True).start()
 
+    def _git_snapshot(self) -> dict | None:
+        """Lightweight bounded git snapshot (branch, HEAD, dirty count); called ONLY on
+        connect and after debounced file changes, never on empty polls."""
+        if not (self.folder / ".git").exists():
+            return None
+        flags = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
+        try:
+            br = subprocess.run(
+                ["git", "-C", str(self.folder), "rev-parse", "--abbrev-ref", "HEAD"],
+                capture_output=True, text=True, timeout=0.5, stdin=subprocess.DEVNULL, **flags,
+            )
+            if br.returncode != 0:
+                return None
+            head = subprocess.run(
+                ["git", "-C", str(self.folder), "rev-parse", "--short", "HEAD"],
+                capture_output=True, text=True, timeout=0.5, stdin=subprocess.DEVNULL, **flags,
+            )
+            st = subprocess.run(
+                ["git", "-C", str(self.folder), "status", "--porcelain"],
+                capture_output=True, text=True, timeout=0.5, stdin=subprocess.DEVNULL, **flags,
+            )
+            dirty_lines = [ln for ln in (st.stdout or "").splitlines() if ln.strip()] if st.returncode == 0 else []
+            return {
+                "branch": br.stdout.strip(),
+                "head": head.stdout.strip() if head.returncode == 0 else "",
+                "dirty": len(dirty_lines),
+            }
+        except (OSError, subprocess.SubprocessError):
+            return None
+
     def _emit_changes(self, pending: set[str]) -> None:
         files = sorted(pending)[:50]
-        self.tell(self.id, {"type": "folder.changed", "data": {"files": files}, "source": "outside"})
+        git_info = self._git_snapshot()
+        payload = {"files": files, **({"git": git_info} if git_info else {})}
+        self.tell(self.id, {"type": "folder.changed", "data": payload, "source": "outside"})
         if self.row.get("check") and not all(fnmatch.fnmatch(f, "*.md") for f in files):
             self.check()
 

@@ -703,7 +703,7 @@ function idMenu(anchor) {
     const places = (app.life.places || []).length
     const upd = update.menuItem(app)
     menu(anchor, [
-        { head: tt('身份', 'Identities') },
+        { head: tt('Ghost Bot', 'Ghost Bots') },
         ...app.identities.map((i) => ({ label: i.name || i.id, checked: i.id === app.identity.id,
             sub: i.id === app.identity.id
                 ? `${i.id} · ${tt(`${places} 个环境`, `${places} place${places === 1 ? '' : 's'}`)} · ${usd((app.usage.today || {}).cost_usd)} ${tt('今天', 'today')}`
@@ -711,12 +711,12 @@ function idMenu(anchor) {
             run: () => { if (i.id !== app.identity.id) useIdentity(i.id) } })),
     ], {
         side: 'top',
-        label: tt('身份', 'Identities'),
-        filter: app.identities.length > 4 ? tt('搜索身份…', 'Search identities…') : '',
+        label: tt('Ghost Bot', 'Ghost Bots'),
+        filter: app.identities.length > 4 ? tt('搜索 Ghost Bot…', 'Search Ghost Bots…') : '',
         footer: [
             upd,
-            { label: tt('编辑当前身份与人设…', 'Edit identity & persona…'), icon: 'edit', run: () => settings.open(app, 'profile') },
-            { label: tt('新建身份…', 'New identity…'), icon: 'plus', run: () => newIdentity() },
+            { label: tt('编辑当前 Ghost Bot 与人设…', 'Edit Ghost Bot & persona…'), icon: 'edit', run: () => settings.open(app, 'profile') },
+            { label: tt('新建 Ghost Bot…', 'New Ghost Bot…'), icon: 'plus', run: () => newIdentity() },
             { label: tt('从 OpenClaw 或 Hermes 导入…', 'Import from OpenClaw or Hermes…'), icon: 'latest', run: () => onboarding.importDialog(app) },
         ].filter(Boolean),
     })
@@ -761,18 +761,18 @@ async function newIdentity(initial = {}) {
         return hit ? models.modelLabel(hit) : id
     }
 
-    const d = dialog(`<h5>${tt('新建身份', 'New identity')}</h5>
+    const d = dialog(`<h5>${tt('新建 Ghost Bot', 'New Ghost Bot')}</h5>
 <div class="dlg-grid2">
-<label><span>${tt('显示名', 'Display name')}</span><input class="field" data-name value="${esc(initial.name || '')}" placeholder="${tt('例如：代码助手', 'e.g. Code Assistant')}"></label>
-<label><span>ID</span><input class="field" data-id value="${esc(initial.id || '')}" pattern="[A-Za-z0-9_-]+" placeholder="code-assistant" spellcheck="false"></label>
+<label><span>${tt('显示名', 'Display name')}</span><input class="field" data-name value="${esc(initial.name || '')}" placeholder="${tt('例如：代码助手', 'e.g. Code Ghost')}"></label>
+<label><span>ID</span><input class="field" data-id value="${esc(initial.id || '')}" pattern="[A-Za-z0-9_-]+" placeholder="code-ghost" spellcheck="false"></label>
 </div>
 <label><span>${tt('默认模型', 'Model')}</span>${models.modelTriggerHtml({ label: modelTriggerLabel(selectedModelId), attrs: `data-model data-value="${esc(selectedModelId)}"` })}</label>
 <div class="dlg-grid2">
 <label><span>${tt('每日额度（美元）', 'Daily budget (US$)')}</span><input class="field" data-budget type="number" min="0" max="10000" step="0.5" value="${esc(initial.budget || '')}" placeholder="${tt('不限', 'Unlimited')}"></label>
 <label><span>${tt('无计费调用上限', 'Daily unpriced calls')}</span><input class="field" data-calls type="number" min="0" max="1000000" step="10" value="${esc(initial.calls || '')}" placeholder="${tt('不限', 'Unlimited')}"></label>
 </div>
-<label><span>${tt('自主运行', 'Autonomous mode')}</span><select class="field" data-proactive><option value="off"${(!initial.proactive || initial.proactive === 'off') ? ' selected' : ''}>${tt('关闭（仅在被调用时响应）', 'Off (only when invoked)')}</option><option value="learn_only"${initial.proactive === 'learn_only' ? ' selected' : ''}>${tt('只为学习', 'Only to learn')}</option><option value="on"${initial.proactive === 'on' ? ' selected' : ''}>${tt('打开', 'On')}</option></select></label>
-<label><span>${tt('初始化方式', 'Start from')}</span><select class="field" data-from><option value="">${tt('空白创建', 'Blank identity')}</option>${sortedIds.map((i) => `<option value="${esc(i.id)}"${initial.from === i.id ? ' selected' : ''}>${esc(tt('克隆：', 'Clone: '))}${esc(i.name)} (${esc(i.id)})</option>`).join('')}</select></label>
+<label><span>${tt('自主运行', 'Autonomous mode')}</span><select class="field" data-proactive><option value="on"${(!initial.proactive || initial.proactive === 'on') ? ' selected' : ''}>${tt('打开', 'On')}</option><option value="learn_only"${initial.proactive === 'learn_only' ? ' selected' : ''}>${tt('只为学习', 'Only to learn')}</option><option value="off"${initial.proactive === 'off' ? ' selected' : ''}>${tt('关闭（仅在被调用时响应）', 'Off (only when invoked)')}</option></select></label>
+<label><span>${tt('初始化方式', 'Start from')}</span><select class="field" data-from><option value="">${tt('空白创建', 'Blank Ghost Bot')}</option>${sortedIds.map((i) => `<option value="${esc(i.id)}"${initial.from === i.id ? ' selected' : ''}>${esc(tt('克隆：', 'Clone: '))}${esc(i.name)} (${esc(i.id)})</option>`).join('')}</select></label>
 <div class="checks" data-clone-opts hidden>
 <label class="check"><input type="checkbox" data-clone-persona${initial.clonePersona === false ? '' : ' checked'}><span>${tt('人设', 'Persona')}</span></label>
 <label class="check"><input type="checkbox" data-clone-skills${initial.cloneSkills === false ? '' : ' checked'}><span>${tt('技能与行为树', 'Skills & reactions')}</span></label>
@@ -864,7 +864,7 @@ async function newIdentity(initial = {}) {
             ...(modelVal ? { model: modelVal } : {}),
             ...(budgetRaw !== '' ? { daily_budget: parseFloat(budgetRaw) } : {}),
             ...(callsRaw !== '' ? { daily_calls: parseInt(callsRaw, 10) } : {}),
-            ...(proactive && proactive !== 'off' ? { proactive } : {}),
+            ...(proactive ? { proactive } : {}),
         }
         const r = await post('/api/agent/identity', payload)
         if (!r.ok) { res.innerHTML = `<span class="c-failed">✕ ${esc(r.error)}</span>${r.fix ? `<small class="fix">${esc(r.fix)}</small>` : ''}`; return }

@@ -2,6 +2,7 @@
 
 from copy import deepcopy
 from contextlib import contextmanager
+import math
 import threading
 import time
 import uuid
@@ -24,8 +25,12 @@ class Thought:
         self.invoke = invoke
         # The spending account the call is charged to (spending.py), checked before it starts.
         self.account, self.source = account, source
-        # None timeout means no wall-clock deadline (unlimited interactive turn).
-        self.deadline = (time.monotonic() + max(0.0, float(timeout))) if timeout is not None else None
+        # None (or non-finite) timeout means no wall-clock deadline (unlimited interactive turn).
+        self.deadline = (
+            time.monotonic() + max(0.0, float(timeout))
+            if timeout is not None and math.isfinite(float(timeout))
+            else None
+        )
         self.cancellation = RequestCancellation()
         self.ready = threading.Event()
         self.reply, self.error, self.outcome = None, None, None

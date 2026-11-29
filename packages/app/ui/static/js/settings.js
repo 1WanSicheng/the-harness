@@ -120,7 +120,7 @@ function openIdentityPicker(app, anchor) {
     const who = activeIdentity(app)
     const rows = sortIdentities(app.identities, app.identity.id)
     menu(anchor, [
-        { head: tt('身份', 'Identities') },
+        { head: tt('Ghost Bot', 'Ghost Bots') },
         ...rows.map((i) => ({
             label: i.name || i.id,
             right: i.id === app.identity.id ? tt('当前', 'Active') : '',
@@ -135,10 +135,10 @@ function openIdentityPicker(app, anchor) {
     ], {
         side: 'bottom',
         align: 'start',
-        label: tt('切换身份', 'Switch identity'),
-        filter: rows.length > 4 ? tt('搜索身份…', 'Search identities…') : '',
+        label: tt('切换 Ghost Bot', 'Switch Ghost Bot'),
+        filter: rows.length > 4 ? tt('搜索 Ghost Bot…', 'Search Ghost Bots…') : '',
         footer: [
-            { label: tt('新建身份…', 'New identity…'), icon: 'plus', run: () => { if (app.newIdentity) app.newIdentity() } },
+            { label: tt('新建 Ghost Bot…', 'New Ghost Bot…'), icon: 'plus', run: () => { if (app.newIdentity) app.newIdentity() } },
         ],
     })
 }
@@ -157,7 +157,7 @@ function renderNav(app, id) {
         + `<div class="nav-search"><input type="search" data-settings-search value="${esc(navSearch)}" placeholder="${tt('搜索设置…', 'Search settings…')}" aria-label="${tt('搜索设置', 'Search settings')}"></div>`
         + `<div class="nav-grp">${tt('本机', 'Global')}</div>`
         + GLOBAL_SECTIONS.filter(([sid]) => PAGES[sid]).map(navBtn).join('')
-        + `<div class="nav-grp nav-grp-id"><span>${tt('身份', 'Identity')}</span><button type="button" class="nav-add" data-act="settings-new-identity" title="${tt('新建身份', 'New identity')}">${icon('plus', 13)}</button></div>`
+        + `<div class="nav-grp nav-grp-id"><span>Ghost Bot</span><button type="button" class="nav-add" data-act="settings-new-identity" title="${tt('新建 Ghost Bot', 'New Ghost Bot')}">${icon('plus', 13)}</button></div>`
         + switcher
         + IDENTITY_SECTIONS.filter(([sid]) => PAGES[sid]).map(navBtn).join('')
         + `<div class="nf"><button type="button" class="back" data-act="settings-close" data-tip="${tt('返回对话', 'Back to chat')}" data-keys="Esc">${icon('left', 15)}<span>${tt('返回', 'Back')}</span></button></div>`

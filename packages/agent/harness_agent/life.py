@@ -44,6 +44,7 @@ can be stopped (stop): its model call is cut off and its task cancelled, what wa
 stands, and the record says "interrupted". Stopped with `hold`, the owner's messages that
 wait stay where they are until the queue is resumed. While the model writes a reply, what
 it has written so far is in `live` for the frontends to show."""
+import ast
 import inspect
 import json
 from pathlib import Path
@@ -63,6 +64,7 @@ from . import safety
 from .approvals import Approvals, parse as parse_code
 from .calendar import Calendar
 from .learning import Learning
+from .policy_compiler import PolicyCompiler
 from .session import Interrupted, Session
 from .state import Identity, IdentityError, first, identities, read, save, release
 
@@ -71,8 +73,67 @@ TICK_SECONDS = 1.0
 # Events piling up in a place wake it for its own look once there are this many, or the
 # oldest is this old.
 PILE_COUNT, PILE_HOURS = 20, 4.0
+# Per-(place, event_kind) sensory coalescing cooldown before falling back to System 2
+# (`unhandled_world`), independent of daily_budget so budget=0 cannot wake-storm.
+WORLD_FALLBACK_COOLDOWN = 120.0
+# Per-node cooldown for 0-LLM skill escalation wakes.
+SKILL_ESCALATE_COOLDOWN = 300.0
+# Seconds of inactivity before `owner_active` decays back to False.
+OWNER_IDLE_SECONDS = 300.0
 # How many intentions it keeps.
 INTENTIONS = 50
+
+_WRITE_MODULES = frozenset({"subprocess", "shutil", "urllib", "http", "socket", "ftplib", "smtplib", "ctypes"})
+_WRITE_ATTRS = frozenset({
+    "write_text", "write_bytes", "unlink", "rmdir", "remove", "rename", "replace",
+    "mkdir", "makedirs", "system", "popen", "chmod", "chown", "truncate",
+})
+_WRITE_BUILTINS = frozenset({"exec", "eval", "compile", "__import__"})
+
+
+def _is_read_only_skill(path: Path) -> tuple[bool, str]:
+    """Static AST check verifying a skill program performs no file writes, network I/O, or
+    subprocess execution so it can run safely in a read-only (`proactive='learn'`) place."""
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"), filename=str(path))
+    except (OSError, SyntaxError) as error:
+        return False, f"cannot parse skill: {error}"
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                root = alias.name.split(".", 1)[0]
+                if root in _WRITE_MODULES:
+                    return False, f"disallowed import {root!r} in read-only place"
+        elif isinstance(node, ast.ImportFrom):
+            root = (node.module or "").split(".", 1)[0]
+            if root in _WRITE_MODULES:
+                return False, f"disallowed import {root!r} in read-only place"
+        elif isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name):
+                if node.func.id in _WRITE_BUILTINS:
+                    return False, f"disallowed call {node.func.id!r} in read-only place"
+                if node.func.id == "open":
+                    mode_node = node.args[1] if len(node.args) >= 2 else next(
+                        (kw.value for kw in node.keywords if kw.arg == "mode"), None
+                    )
+                    if isinstance(mode_node, ast.Constant) and isinstance(mode_node.value, str):
+                        if any(ch in mode_node.value for ch in ("w", "a", "x", "+")):
+                            return False, f"disallowed open(..., {mode_node.value!r}) in read-only place"
+                    elif mode_node is not None:
+                        return False, "dynamic open() mode disallowed in read-only place"
+            elif isinstance(node.func, ast.Attribute):
+                if node.func.attr in _WRITE_ATTRS:
+                    return False, f"disallowed method .{node.func.attr}() in read-only place"
+                if node.func.attr == "open":
+                    mode_node = node.args[0] if node.args else next(
+                        (kw.value for kw in node.keywords if kw.arg == "mode"), None
+                    )
+                    if isinstance(mode_node, ast.Constant) and isinstance(mode_node.value, str):
+                        if any(ch in mode_node.value for ch in ("w", "a", "x", "+")):
+                            return False, f"disallowed .open({mode_node.value!r}) in read-only place"
+                    elif mode_node is not None:
+                        return False, "dynamic .open() mode disallowed in read-only place"
+    return True, "read-only"
 
 
 class Job:
@@ -94,7 +155,7 @@ class Life:
     """One identity's life (see the module)."""
 
     def __init__(self, identity: Identity, *, connection=None, model=None, model_config=None, tasks=None,
-                 runner_factory=None, clock=time.time, is_run_alive=None):
+                 runner_factory=None, clock=time.time, is_run_alive=None, orient_on_start=False):
         self.identity = identity
         self.connection = connection          # the host (harness.sdk.Host)
         self.is_run_alive = is_run_alive      # (run_id) -> bool: whether the host currently runs it
@@ -103,6 +164,7 @@ class Life:
         self.tasks_factory = tasks            # retained optional parameter (unused in single-brain mode)
         self.runner_factory = runner_factory  # (chat, row, meta, authority, mode) -> runner_factory for Session
         self.clock = clock
+        self.orient_on_start = bool(orient_on_start)
         self.chats = Chats(identity)
         self.state_path = identity.directory / "life-state.json"
         saved = read(self.state_path, {})
@@ -142,7 +204,10 @@ class Life:
         self.day = saved.get("day") or Date.fromtimestamp(self.clock()).isoformat()
         self.paused_own = bool(saved.get("paused_own"))
         self.asleep_since = saved.get("asleep_since")
-        self.running = {}                      # chat -> the node whose answer runs there
+        self._oriented = bool(saved.get("oriented"))
+        self._world_cooldowns = {}             # (place, kind) -> last unhandled_world timestamp
+        self._skill_escalate_cooldowns = {}    # node_name -> last skill escalation timestamp
+        self._place_online_state = {}          # place -> last known online bool (dedup flips)
         self.hooks = {}                        # what later parts add: skill, calendar...
         self.levels = {}                       # chat -> the authority of the turn running there
         self.approvals = Approvals(self)
@@ -157,6 +222,7 @@ class Life:
         self.title_model_fn = None             # optional (seed_text) -> str override for auto-titling
         self._titling = set()                  # chats with an in-flight auto-title worker
         self.learning = Learning(self)
+        self.compiler = PolicyCompiler(self)
         self.hooks["tick:learning"] = self.learning.tick
         self.hooks["notes:learning"] = self.learning.notes
         self.hooks["action:read_skill"] = lambda chat, request: {"skill": self.learning.read_skill(request.get("name"))}
@@ -180,6 +246,8 @@ class Life:
         for chat in list(self.waiting):
             if self.waiting[chat] and not self.paused:
                 self.inbox.put(("route_waiting", chat))
+        if self.orient_on_start and not self._oriented and not self.paused:
+            self.inbox.put(("orient",))
         self._prune()
 
     def _interrupted_steps(self, chat: str, limit: int = 6) -> list[str]:
@@ -521,6 +589,17 @@ class Life:
         """Connect a new place now (and from now on)."""
         row = places_module.add(self.identity, kind, **fields)
         self._open_place(row)
+        if self.alive:
+            place_obj = self.places.get(row["id"])
+            git_info = place_obj._git_snapshot() if hasattr(place_obj, "_git_snapshot") else None
+            payload = {
+                "id": row["id"],
+                "kind": row["kind"],
+                "title": row.get("title") or row["id"],
+                **({"folder": row["folder"]} if row.get("folder") else {}),
+                **({"git": git_info} if git_info else {}),
+            }
+            self.tell(row["id"], {"type": "place.connected", "data": payload, "source": "place"})
         return row
 
     def project(self, folder) -> dict:
@@ -566,7 +645,12 @@ class Life:
             found.close()
         self.channel_kinds.pop(place, None)
         self.logged_in.pop(place, None)
+        self._place_online_state.pop(place, None)
         places_module.remove(self.identity, place)
+        if self.alive and found is not None:
+            self.tell(None, {"type": "place.disconnected",
+                             "data": {"id": place, "kind": found.kind, "title": found.row.get("title") or place},
+                             "source": "place"})
 
     def reconnect(self, place, **changes) -> dict:
         """Connect a place again with `changes` to what is kept of it (a channel account
@@ -643,7 +727,8 @@ class Life:
                                    "held": sorted(self.holding),
                                    "waiting": {chat: rows for chat, rows in self.waiting.items() if rows},
                                    "day": self.day, "paused_own": self.paused_own,
-                                   "asleep_since": self.asleep_since})
+                                   "asleep_since": self.asleep_since,
+                                   "oriented": self._oriented})
 
     def status(self) -> dict:
         spent = self.identity.account().day()
@@ -757,7 +842,9 @@ class Life:
         if meta.get("kind") == "new" and not meta.get("workspace_locked"):
             self.chats.update(chat, workspace_locked=True)
         if not self.paused:
-            self.tree.judge(self._view({"kind": "owner.message", "data": {"text": text, "channel": channel}}))
+            self.record_owner_active(True)
+            self.tree.judge(self._view({"kind": "owner.message", "scope": "internal",
+                                        "data": {"text": text, "channel": channel}}))
         cid = str(client_id).strip() if client_id else None
         job = Job("owner", chat, text=text, channel=channel, queued=self.clock(),
                   **({"expanded_text": expanded.prompt, "command": expanded.name} if expanded is not None else {}),
@@ -1083,6 +1170,8 @@ class Life:
                     self._event(item[1], item[2])
                 elif item[0] == "route_waiting":
                     self._route_waiting(item[1])
+                elif item[0] == "orient":
+                    self._maybe_orient()
                 else:
                     self._tick()
             except Exception:
@@ -1137,7 +1226,7 @@ class Life:
             expired = bool(self.logged_in.get(place)) and not data.get("online")
             self.logged_in[place] = bool(data.get("online"))
         if expired:
-            login_ev = {"kind": "channel.login_expired", "place": place,
+            login_ev = {"kind": "channel.login_expired", "scope": "internal", "place": place,
                         "data": {"place": place, "reason": str(data.get("reason") or "login expired")}}
             if not self.paused:
                 taken_login = self.tree.judge(self._view(login_ev))
@@ -1166,7 +1255,8 @@ class Life:
             self.say(MAIN, data.get("text") or "", channel=self.places[place].row.get("channel"))
             self.reply_to[MAIN] = (place, data.get("message"))
             return
-        event = {"seq": row["seq"], "time": row["time"], "kind": kind, "place": place, "data": data,
+        scope = self._event_scope(place, kind, entry)
+        event = {"seq": row["seq"], "time": row["time"], "kind": kind, "scope": scope, "place": place, "data": data,
                  "addressed": bool(data.get("addressed")), "end": entry.get("end"), "verb": entry.get("verb"),
                  "own": own, "others": how.get("others")}
         self.waiting.setdefault(chat, []).append(event)
@@ -1174,6 +1264,69 @@ class Life:
         if not self.paused:
             self._route(chat, event)
             self._intentions_on(event)
+
+    _INTERNAL_KINDS = frozenset({
+        "asp.outcome",
+        "owner.message",
+        "approval.waiting",
+        "channel.login_expired",
+        "calendar.due",
+        "intention.due",
+        "chat.quiet",
+        "learning.consolidate_ready",
+        "sleep.deferred_ready",
+    })
+
+    def _event_scope(self, place, kind: str, entry: dict) -> str:
+        """Assign trusted host envelope scope (`world`, `muted`, or `internal`). Never read from payload data."""
+        if kind in self._INTERNAL_KINDS:
+            return "internal"
+        if kind in ("place.online", "place.offline") and place is not None:
+            now_online = (kind == "place.online")
+            prev = self._place_online_state.get(place)
+            self._place_online_state[place] = now_online
+            if prev is None or prev == now_online:
+                return "internal"
+        place_obj = self.places.get(place) if place is not None else None
+        if place_obj is not None and places_module.proactive(self.identity, place_obj.row) == "off":
+            return "muted"
+        return "world"
+
+    def _maybe_orient(self) -> None:
+        """Inject one initial `scope="world"` observation on first ready boot (when MAIN has
+        zero user/reply turns and a real model is configured), never hardcoding any greeting
+        script — the Ghost Bot's SOUL.md governs whether it speaks, explores, or stays silent."""
+        if self._oriented or self.paused:
+            return
+        try:
+            existing = self.chats.read(MAIN, after=0, limit=50)
+            if any(r.get("event") in ("user", "reply") for r in existing):
+                self._oriented = True
+                self._persist()
+                return
+        except (OSError, ValueError):
+            pass
+        ev = {
+            "kind": "world.ready",
+            "scope": "world",
+            "place": None,
+            "time": self.clock(),
+            "addressed": False,
+            "data": {
+                "first_start": True,
+                "places": [
+                    {"id": p.id, "kind": p.kind, "title": p.row.get("title") or p.id, "online": p.online}
+                    for p in self.places.values()
+                ],
+            },
+        }
+        taken = self.tree.judge(self._view(ev))
+        if taken is not None:
+            self._oriented = True
+            self._world_cooldowns[(None, "world.ready")] = self.clock()
+            self.waiting.setdefault(MAIN, []).append(ev)
+            self._persist()
+            self._answer(MAIN, taken, ev)
 
     def _answer_code(self, text, place) -> bool:
         """A short code answering an approval ("A7 approve"): the channel side answers it
@@ -1189,30 +1342,51 @@ class Life:
                           handled_elsewhere=result["handled_elsewhere"])
         return True
 
+    def record_owner_active(self, active: bool = True) -> None:
+        """Update owner activity presence fact with a decay timestamp."""
+        self.facts["owner_active"] = bool(active)
+        if active:
+            self.facts["owner_seen"] = self.clock()
+
     def _view(self, event=None) -> dict:
+        now = self.clock()
+        seen = self.facts.get("owner_seen")
+        if self.facts.get("owner_active") and seen is not None and now - float(seen) > OWNER_IDLE_SECONDS:
+            self.facts["owner_active"] = False
         busy = {self.chats.meta(chat).get("place") for chat in list(self.busy)}
         if self.paused_own:
             proactive_mode = "off"
         else:
             try:
-                proactive_mode = self.identity.settings().get("proactive", "off")
+                proactive_mode = self.identity.settings().get("proactive", "on")
             except (ValueError, OSError):
-                proactive_mode = "off"
+                proactive_mode = "on"
         facts = {**self.facts, "asleep": bool(self.asleep_since), "paused": self.paused,
                  "pace_ok": self._pace_ok(), "proactive_mode": proactive_mode,
                  "learning_mode": self.learning.mode(),
-                 "hour": time.localtime(self.clock()).tm_hour,
+                 "hour": time.localtime(now).tm_hour,
                  "working_in": sorted({self.places[p].kind for p in busy if p in self.places})}
-        return {"event": event, "facts": facts, "now": self.clock()}
+        return {"event": event, "facts": facts, "now": now}
 
     def _route(self, chat, event) -> None:
-        """The tree, judged from its root on this event: the node that takes over answers it;
-        when none does, it stays in the record (and counts toward a pile)."""
+        """The tree, judged from its root on this event: compiled 0-LLM reflexes fire
+        immediately; fallback wakes to `unhandled_world` are coalesced per (place, kind)
+        with a sensory cooldown independent of daily_budget."""
         if event.get("own"):
             return
         self._facts_from(event)
-        taken = self.tree.judge(self._view(event))
+        routed = event
+        if event.get("scope") == "world":
+            now = self.clock()
+            key = (event.get("place"), event.get("kind"))
+            last = self._world_cooldowns.get(key)
+            if chat in self.busy or (last is not None and now - last < WORLD_FALLBACK_COOLDOWN):
+                # Bypass `unhandled_world` while allowing all concrete learned reflexes & `named`.
+                routed = {**event, "scope": "world_coalesced"}
+        taken = self.tree.judge(self._view(routed))
         if taken is not None:
+            if taken["node"] == "unhandled_world":
+                self._world_cooldowns[(event.get("place"), event.get("kind"))] = self.clock()
             self._answer(chat, taken, event)
 
     def _facts_from(self, event) -> None:
@@ -1220,8 +1394,7 @@ class Life:
         data = event.get("data") or {}
         kind = event.get("kind") or ""
         if kind.endswith(("owner_input", "owner_active")):
-            self.facts["owner_active"] = bool(data.get("active", True))
-            self.facts["owner_seen"] = self.clock()
+            self.record_owner_active(bool(data.get("active", True)))
         if isinstance(data.get("battery"), (int, float)):
             self.facts["battery"] = data["battery"]
 
@@ -1236,6 +1409,15 @@ class Life:
             return f"{data['count']} new events piled up here"
         if kind == "sleep.deferred_ready":
             return "what piled up while it was asleep"
+        if kind == "world.ready":
+            return "initial world observation"
+        if kind == "place.connected":
+            return f"connected place {data.get('title') or event.get('place')}"
+        if kind == "place.disconnected":
+            return f"disconnected place {data.get('title') or data.get('id')}"
+        if kind == "folder.changed":
+            files = data.get("files") or []
+            return f"{len(files)} file(s) changed in {event.get('place')}"
         return taken.get("about") or taken["node"]
 
     def _maybe_notify(self, answer, chat, event) -> None:
@@ -1282,10 +1464,6 @@ class Life:
                           place=self.chats.meta(chat).get("place"))
         self.chats.record(chat, "reaction", node=taken["node"], about=taken.get("about"), answer=answer,
                           path=taken["path"], **({"event_seq": event["seq"]} if event and event.get("seq") else {}))
-        # A node higher up interrupts what a lower one is doing.
-        running = self.running.get(chat)
-        if running is not None and taken["rank"] < running["rank"] and running.get("stop"):
-            running["stop"]()
         if "wake" in answer:
             self._maybe_notify(answer, chat, event)
             wake_cfg = answer["wake"]
@@ -1379,7 +1557,7 @@ class Life:
         for chat, events in list(self.waiting.items()):
             deferred = [e for e in events if e.get("deferred")]
             if deferred:
-                ev = {"kind": "sleep.deferred_ready", "data": {"count": len(deferred)}}
+                ev = {"kind": "sleep.deferred_ready", "scope": "internal", "data": {"count": len(deferred)}}
                 taken = self.tree.judge(self._view(ev))
                 if taken is not None:
                     self._answer(chat, taken, ev)
@@ -1463,7 +1641,7 @@ class Life:
 
     def proactive_allows(self, purpose="act") -> bool:
         """Whether it may act on its own now (agent.proactive, pause on its own)."""
-        mode = self.identity.settings().get("proactive", "off")
+        mode = self.identity.settings().get("proactive", "on")
         if self.paused_own or mode == "off":
             return False
         return mode == "on" or purpose == "learn"
@@ -1526,7 +1704,7 @@ class Life:
         so intentions blocked by asleep or pace_ok are preserved until the gate reopens."""
         consumed = []
         for row in rows:
-            ev = {"kind": "intention.due",
+            ev = {"kind": "intention.due", "scope": "internal",
                   "data": {"id": row["id"], "kind": row.get("kind", "act"), "what": row["what"]}}
             taken = self.tree.judge(self._view(ev))
             if taken is not None:
@@ -1549,7 +1727,7 @@ class Life:
             self._dispatch_intentions(due)
 
     def _piles(self, now) -> None:
-        """Events piling up in a place it may look at on its own route through T_0 (backlog_piled)."""
+        """Events piling up in a place it may look at on its own route through T_0 (`unhandled_world`)."""
         for chat, events in list(self.waiting.items()):
             fresh = [e for e in events if not e.get("own") and not e.get("deferred") and not e.get("piled")]
             if not fresh:
@@ -1559,7 +1737,7 @@ class Life:
             if place is None or places_module.proactive(self.identity, place.row) == "off":
                 continue
             if len(fresh) >= PILE_COUNT or now - min(e["time"] for e in fresh) >= PILE_HOURS * 3600:
-                ev = {"kind": "space.piled", "place": place.id, "data": {"count": len(fresh)}}
+                ev = {"kind": "space.piled", "scope": "world", "place": place.id, "data": {"count": len(fresh)}}
                 taken = self.tree.judge(self._view(ev))
                 if taken is not None:
                     for e in fresh:
@@ -1623,7 +1801,7 @@ class Life:
                               chats=self.chats, place=place, bound_place=meta.get("place"),
                               actor=(lambda verb, obj, args, chat=chat: self.act(chat, verb, obj, args)),
                               runner_factory=bound_factory)
-            session.notes = lambda chat=chat: self.notes(chat)
+            session.notes = lambda chat=chat, job_kind="owner": self.notes(chat, job_kind=job_kind)
             session.resolve_mentions = lambda text, chat=chat: self.resolve_mentions(chat, text)
             session.explain = lambda error, chat=chat: self.model_problem(chat, error)
             session.on_live = lambda text, reasoning, chat=chat: self._live(chat, text, reasoning)
@@ -1634,6 +1812,7 @@ class Life:
             session.has_out_of_band_title = lambda chat=chat: self._has_out_of_band_title(chat)
             session.extras = {"intend": lambda request, chat=chat: self.intend(chat, request),
                               "persona": lambda request, chat=chat: self.persona(chat, request),
+                              "place_policy": lambda request, chat=chat: self.place_policy(chat, request),
                               "reaction": lambda request, chat=chat: self.owner_reaction(chat, request),
                               "tree_evolve": lambda request, chat=chat: self.tree_evolve(chat, request),
                               "write_artifact": lambda request, chat=chat: self.write_artifact(chat, request)}
@@ -1643,25 +1822,29 @@ class Life:
             self.sessions[chat] = session
         return session
 
-    def notes(self, chat) -> str:
-        """What the model is told when woken, beside the chat: its budget and time today, its
-        tree, its intentions, and how its thinking ends."""
-        spent = self.identity.account().day()
-        now = time.localtime(self.clock())
-        hours = 24 - now.tm_hour - now.tm_min / 60
-        if spent["daily_budget"] > 0:
-            left = spent.get("own_left_usd")
-            if left is None:
-                left = spent.get("left_usd") or 0.0
-            budget_note = (f"Budget for your own work today: ${left:.2f} left over about {hours:.0f} hours "
-                           f"(${spent.get('reserve', 0):.2f} more is kept for your owner); with less left, "
-                           "think less often and pick cheaper things.")
-        else:
-            budget_note = f"No daily budget limit is set (${spent['cost_usd']:.2f} spent today)."
-        lines = [WAKE.format(budget=budget_note,
-                             proactive=self.identity.settings().get("proactive", "off")
-                             + (" (paused on its own)" if self.paused_own else "")),
-                 "Your tree of reactions:\n" + self.tree.describe()]
+    def notes(self, chat, *, job_kind="owner") -> str:
+        """What the model is told beside the chat: operational state, tree of reactions,
+        intentions, and (on autonomous wakes only) personality-neutral wake guidance."""
+        lines = []
+        if job_kind == "wake":
+            spent = self.identity.account().day()
+            now = time.localtime(self.clock())
+            hours = 24 - now.tm_hour - now.tm_min / 60
+            if spent["daily_budget"] > 0:
+                left = spent.get("own_left_usd")
+                if left is None:
+                    left = spent.get("left_usd") or 0.0
+                budget_note = (f"Budget for your own work today: ${left:.2f} left over about {hours:.0f} hours "
+                               f"(${spent.get('reserve', 0):.2f} more is kept for your owner); with less left, "
+                               "think less often and pick cheaper things.")
+            else:
+                budget_note = f"No daily budget limit is set (${spent['cost_usd']:.2f} spent today)."
+            lines.append(WAKE.format(
+                budget=budget_note,
+                proactive=self.identity.settings().get("proactive", "on")
+                + (" (paused on its own)" if self.paused_own else ""),
+            ))
+        lines.append("Your tree of reactions:\n" + self.tree.describe())
         mine = [row for row in self.intentions if row.get("chat") == chat]
         if mine:
             lines.append("Intentions you left here: " + json.dumps(mine, ensure_ascii=False))
@@ -1670,8 +1853,6 @@ class Life:
                 text = hook(chat)
                 if text:
                     lines.append(text)
-        if chat == MAIN and not (self.identity.directory / "named.json").exists():
-            lines.append(FIRST_CHAT)
         meta = self.chats.meta(chat)
         if self._chat_mode(chat) == "plan":
             lines.append('Mode: Plan. Read-only: inspect if needed, then write the full design/implementation plan '
@@ -1716,10 +1897,11 @@ class Life:
                              + (f" It runs in an isolated copy of that folder, {copied['folder']} (a git worktree on the "
                                 f"branch {copied['branch']}): nothing changes in the folder itself until that branch is "
                                 "merged, so say so when you report what was done." if copied.get("folder") else ""))
-        if chat == MAIN or meta.get("kind") == "new":
+        if chat == MAIN or meta.get("kind") in ("new", "place"):
             lines.append(OWNER_REACTION)
-            lines.append("Places your owner connected (a task names one with \"place\"): " + json.dumps(
-                [{"id": p.id, "kind": p.kind, "title": p.row.get("title"), "online": p.online}
+            lines.append("Connected places and their proactive policy (off=muted, learn=read-only, do=full): " + json.dumps(
+                [{"id": p.id, "kind": p.kind, "title": p.row.get("title"), "online": p.online,
+                  "proactive": places_module.proactive(self.identity, p.row)}
                  for p in self.places.values()], ensure_ascii=False))
         return "\n\n".join(lines)
 
@@ -1774,22 +1956,63 @@ class Life:
         return {"ok": True, "name": safe, "title": title, "path": str(target), "size": size}
 
     def persona(self, chat, request) -> dict:
-        """What the owner said it should be called and be like: into IDENTITY.md and SOUL.md."""
+        """What the owner said it should be called and be like: into IDENTITY.md and SOUL.md.
+        Supports mode='append' (default) or mode='replace' for clean SOUL.md revision."""
         from harness.sdk import atomic_write
 
         if chat != MAIN or self.levels.get(chat) != "owner":
             return {"error": "only your owner, in the main conversation, decides your name and persona"}
+        mode = str(request.get("mode") or "append").strip().lower()
+        if mode not in ("append", "replace"):
+            return {"error": "persona mode must be 'append' or 'replace'"}
         done = {}
         if str(request.get("name") or "").strip():
             self.identity.rename(str(request["name"]).strip())
             done["name"] = self.identity.name
         if str(request.get("soul") or "").strip():
             path = self.identity.directory / "SOUL.md"
-            text = path.read_text(encoding="utf-8") if path.exists() else "# Soul\n"
-            atomic_write(path, text.rstrip("\n") + "\n\n" + str(request["soul"]).strip()[:4000] + "\n")
-            done["soul"] = True
+            body = str(request["soul"]).strip()[:4000]
+            if mode == "replace":
+                content = body if body.startswith("#") else f"# Soul\n\n{body}"
+                atomic_write(path, content.rstrip("\n") + "\n")
+            else:
+                text = path.read_text(encoding="utf-8") if path.exists() else "# Soul\n"
+                atomic_write(path, text.rstrip("\n") + "\n\n" + body + "\n")
+            done["soul"] = mode
         save(self.identity.directory / "named.json", {"time": self.clock(), **done})
         return {"persona": done}
+
+    def place_policy(self, chat, request) -> dict:
+        """Asymmetric place autonomy policy (`off` | `learn` | `do`):
+        - Downgrades (`do -> learn -> off`) or no-ops apply immediately.
+        - Upward escalations (`off -> learn`, `learn -> do`, `off -> do`) ALWAYS require
+          explicit owner approval via `approvals.ask`, preventing silent privilege escalation."""
+        authority = self.levels.get(chat, "own")
+        if authority == "other":
+            return {"error": "other participants cannot change place autonomy policies"}
+        place_id = str(request.get("place") or "").strip()
+        wanted = str(request.get("proactive") or "").strip().lower()
+        if not place_id or place_id not in self.places:
+            return {"error": f"no connected place {place_id!r}"}
+        if wanted not in places_module.PROACTIVE:
+            return {"error": f"proactive policy must be one of {', '.join(places_module.PROACTIVE)}"}
+        place_obj = self.places[place_id]
+        current = places_module.proactive(self.identity, place_obj.row)
+        rank = {"off": 0, "learn": 1, "do": 2}
+        if rank[wanted] > rank[current]:
+            state, why = self.approvals.ask(
+                chat,
+                f"Upgrade place {place_id!r} autonomy from {current!r} to {wanted!r}",
+                verb="place_policy",
+                place=place_id,
+            )
+            if state != "approved":
+                return {"approved": False, "state": state, "reason": why, "place": place_id, "proactive": current}
+        spaces = self.identity.settings_section("spaces")
+        spaces.setdefault(place_id, {})["proactive"] = wanted
+        self.identity.set_section("spaces", spaces)
+        self.chats.record(chat, "policy", place=place_id, before=current, after=wanted)
+        return {"ok": True, "place": place_id, "before": current, "proactive": wanted}
 
     def owner_reaction(self, chat, request) -> dict:
         """What the owner said, when it fits the tree: a node added under governed authority."""
@@ -1967,7 +2190,9 @@ class Life:
 
     def run_skill(self, chat, name, args, event, taken) -> dict:
         """The tree calls a builtin lifecycle skill or a verified learned skill's program.py
-        without the model. Where the environment has outside consequences, only an effective skill."""
+        without the model. Enforces place proactive policy, supports flexible entrypoints
+        (`main` or `<skill_name>`), records real uses for promotion/demotion, and supports
+        cooldown-gated `{"escalate": "reason"}` wakes to System 2."""
         if name in ("builtin.summary", "builtin.morning_brief"):
             self.calendar.record_summary(self.clock())
             return {"end": "done"}
@@ -1981,33 +2206,106 @@ class Life:
         meta = self.chats.meta(chat)
         place = self.places.get(meta.get("place"))
         kind = place.kind if place is not None else None
+        place_policy = places_module.proactive(self.identity, place.row) if place is not None else "do"
         row = next((r for r in self.learning.skills() if r["name"] == name), None)
-        if row is None or row.get("archived") or not (self.learning.skills_root / name / "program.py").exists():
+        program_path = self.learning.skills_root / name / "program.py"
+        executed = False
+        elapsed = 0.0
+        escalate_reason = None
+        if row is None or row.get("archived") or not program_path.exists():
             outcome = {"end": "refused", "reason": f"no skill {name!r} with a program"}
         elif kind == "ssh":
             outcome = {"end": "refused", "reason": "local skill programs cannot execute directly inside a remote SSH workspace"}
+        elif place is not None and place_policy == "off":
+            outcome = {"end": "refused", "reason": f"place {place.id!r} proactive policy is 'off'"}
+        elif place is not None and place_policy == "learn":
+            ro_ok, ro_reason = _is_read_only_skill(program_path)
+            if not ro_ok:
+                outcome = {"end": "refused", "reason": f"place {place.id!r} is read-only ('learn'): {ro_reason}"}
+            else:
+                outcome = None
         elif kind not in ("folder", None) and row["evidence"] != "effective":
             outcome = {"end": "refused", "reason": f"the tree calls a skill here only once it is effective "
                                                    f"({name} is {row['evidence']}); the model may call it by hand"}
         else:
+            outcome = None
+
+        if outcome is None:
             import subprocess
             import sys as _sys
 
             folder = getattr(place, "folder", None) or self.identity.directory
-            runner = ("import json, sys, runpy\nspace = runpy.run_path(sys.argv[1])\n"
-                      "data = json.load(sys.stdin)\nresult = space['main'](data['event'], **data['args'])\n"
-                      "print(json.dumps(result, default=str))")
+            runner = (
+                "import inspect, json, sys, runpy\n"
+                "space = runpy.run_path(sys.argv[1])\n"
+                "skill_name = sys.argv[2]\n"
+                "fn = space.get('main') or space.get(skill_name)\n"
+                "if not callable(fn):\n"
+                "    pubs = [v for k, v in space.items() if not k.startswith('_') and callable(v) and getattr(v, '__module__', '') == '<run_path>']\n"
+                "    fn = pubs[0] if len(pubs) == 1 else None\n"
+                "if fn is None:\n"
+                "    raise KeyError(f'no entrypoint main or {skill_name} in skill')\n"
+                "data = json.load(sys.stdin)\n"
+                "ev, kw = data.get('event') or {}, data.get('args') or {}\n"
+                "sig = inspect.signature(fn)\n"
+                "params = list(sig.parameters.values())\n"
+                "has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params)\n"
+                "pos_params = [p for p in params if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)]\n"
+                "if not params:\n"
+                "    result = fn()\n"
+                "elif has_var_kw and pos_params:\n"
+                "    result = fn(ev, **kw)\n"
+                "elif has_var_kw:\n"
+                "    result = fn(**kw)\n"
+                "elif len(pos_params) == 1 and not kw:\n"
+                "    result = fn(ev)\n"
+                "else:\n"
+                "    call_kw = {k: v for k, v in kw.items() if k in sig.parameters}\n"
+                "    result = fn(ev, **call_kw) if pos_params and pos_params[0].name not in call_kw else fn(**call_kw)\n"
+                "print(json.dumps(result, default=str))\n"
+            )
+            started = time.monotonic()
+            executed = True
             try:
-                done = subprocess.run([_sys.executable, "-c", runner, str(self.learning.skills_root / name / "program.py")],
-                                      input=json.dumps({"event": event or {}, "args": args or {}}), text=True,
-                                      capture_output=True, cwd=str(folder), timeout=600, encoding="utf-8")
+                done = subprocess.run(
+                    [_sys.executable, "-c", runner, str(program_path), name],
+                    input=json.dumps({"event": event or {}, "args": args or {}}),
+                    text=True, capture_output=True, cwd=str(folder), timeout=600, encoding="utf-8",
+                )
+                elapsed = round(max(0.0, time.monotonic() - started), 3)
+                stdout = done.stdout[-2000:]
                 outcome = {"end": "done" if done.returncode == 0 else "failed",
-                           "result": done.stdout[-1000:], **({"reason": done.stderr[-500:]} if done.returncode else {})}
+                           "result": stdout[-1000:], **({"reason": done.stderr[-500:]} if done.returncode else {})}
+                if done.returncode == 0 and stdout.strip():
+                    try:
+                        parsed = json.loads(stdout.strip().splitlines()[-1])
+                        if isinstance(parsed, dict) and parsed.get("escalate"):
+                            escalate_reason = str(parsed["escalate"])[:300]
+                    except ValueError:
+                        pass
             except subprocess.TimeoutExpired:
+                elapsed = round(max(0.0, time.monotonic() - started), 3)
                 outcome = {"end": "unknown", "reason": "the skill ran out of time"}
+
+        if executed:
+            try:
+                self.learning.record_skill_use(
+                    name, outcome.get("end") == "done",
+                    reason=str(outcome.get("reason") or ""), seconds=elapsed,
+                )
+            except Exception:
+                pass
+
         self.chats.record(chat, "outcome", verb=f"skill {name}", node=taken.get("node"), **outcome)
+        if escalate_reason:
+            node_name = str(taken.get("node") or name)
+            now = self.clock()
+            last_esc = self._skill_escalate_cooldowns.get(node_name)
+            if last_esc is None or now - last_esc >= SKILL_ESCALATE_COOLDOWN:
+                self._skill_escalate_cooldowns[node_name] = now
+                self.wake(chat, f"skill {name} escalated: {escalate_reason}", whose="own", node=node_name)
         if outcome.get("end") in ("failed", "unknown"):
-            fail_ev = {"kind": "asp.outcome", "end": outcome["end"], "verb": f"skill.{name}",
+            fail_ev = {"kind": "asp.outcome", "scope": "internal", "end": outcome["end"], "verb": f"skill.{name}",
                        "place": getattr(place, "id", None), "origin_whose": "own",
                        "reason": outcome.get("reason"), "data": {"output": outcome.get("reason") or ""}}
             fail_taken = self.tree.judge(self._view(fail_ev))
@@ -2017,7 +2315,7 @@ class Life:
 
     def _calendar_due(self, now) -> None:
         for row in self.calendar.peek_due(now):
-            ev = {"kind": "calendar.due", "by": row["by"],
+            ev = {"kind": "calendar.due", "scope": "internal", "by": row["by"],
                   "data": {"id": row["id"], "by": row["by"], "kind": row["kind"], "title": row["title"]}}
             taken = self.tree.judge(self._view(ev))
             if taken is not None:
@@ -2126,9 +2424,11 @@ class Life:
             events = self.waiting.pop(chat, [])
             self._persist()
             recent, summary = self._split(events)
+            wake_started = self.clock()
             answer = session.wake(job.data.get("why") or [], recent, summary=summary)
             if answer:
                 self._deliver(chat, answer, events=events)
+            self._record_wake_trace(chat, job, events, answer, wake_started)
             return {"answer": answer, "chat": chat}
         except Interrupted as stopped:
             # What was done until then stands; the record says where it stopped and why, with
@@ -2148,6 +2448,44 @@ class Life:
                 # What woke it waits for the model, after the reset.
                 self.waiting.setdefault(chat, [])
             return {"asleep": str(error), "chat": chat}
+
+    def _record_wake_trace(self, chat, job, events, answer, started: float) -> None:
+        """Record a 0-LLM decision trace entry for System 2 -> System 1 PolicyCompiler."""
+        try:
+            meta = self.chats.meta(chat)
+            place_id = meta.get("place")
+            place_obj = self.places.get(place_id) if place_id else None
+            primary = next((e for e in reversed(events or ()) if isinstance(e, dict) and e.get("kind")), None)
+            rows = [r for r in self.chats.read(chat) if r.get("time", 0) >= started]
+            skills_used = sorted({
+                str(r.get("skill")) for r in rows
+                if r.get("event") == "task_step" and r.get("kind") == "skill" and r.get("skill")
+            })
+            verbs_used = sorted({
+                str(r.get("verb")) for r in rows
+                if r.get("event") == "action" and r.get("verb")
+            })
+            if answer:
+                decision = "replied"
+            elif skills_used or verbs_used:
+                decision = "acted"
+            else:
+                decision = "silent_done"
+            self.compiler.trace.append({
+                "time": self.clock(),
+                "chat": chat,
+                "place": (primary or {}).get("place") or place_id,
+                "place_kind": place_obj.kind if place_obj is not None else None,
+                "trigger_node": job.data.get("node"),
+                "event_kind": (primary or {}).get("kind"),
+                "scope": (primary or {}).get("scope") or "world",
+                "addressed": bool((primary or {}).get("addressed", False)),
+                "decision": decision,
+                "skills_used": skills_used,
+                "verbs_used": verbs_used,
+            })
+        except Exception:
+            pass
 
     def _split(self, events):
         """Events older than agent.stale_hours become one summary text."""
@@ -2693,16 +3031,14 @@ class Life:
             self.chats.record(chat, "outcome", verb=verb, **outcome)
 
 
-WAKE = """You were woken because there is something worth thinking about. Decide whether to do something and
-what: a piece of work, learning something, following something up, replying, or nothing. {budget} Acting on your own: {proactive}.
-Before you finish (plain-text reply or <done>note</done>), leave any follow-up intentions inside a <python> block with
-life.intend(what="...", at="HH:MM") (or in_minutes=N, or after_event="...", or op="cancel", id="...").
-Then only your tree of reactions runs until then."""
-
-FIRST_CHAT = """This is your first conversation with your owner. In your first reply, also ask what you should be
-called and what personality you should have. When they answer, record it inside a <python> block with
-life.persona(name="the name they gave", soul="the personality, tone and limits they described");
-if they do not want to choose, call life.persona() and keep the defaults."""
+WAKE = """You were woken autonomously by an observation or due item.
+Let your SOUL.md govern how you respond — every option below is an equal first-class choice:
+- Speak to your owner (plain text) if your character and judgment say it is worth saying.
+- Perform read-only inspection or bounded work allowed by the place's proactive policy.
+- Leave a follow-up intention with life.intend(what="...", at="HH:MM" | in_minutes=N | after_event="...")
+  or refine a recurring reaction rule with life.tree_evolve(...).
+- End silently with <done>brief reason</done> whenever silence fits your SOUL.md or nothing is needed.
+{budget} Autonomous mode: {proactive}. After this turn ends, only your tree of reactions runs at zero model cost."""
 
 CALENDAR = """Your calendar is an ordinary calendar you and your owner both use. Add entries inside a <python> block with
 life.calendar(title="...", at="ISO time or HH:MM", until=None, kind="goal|task|reminder|plan",
@@ -2776,7 +3112,8 @@ class Service:
                     extra_rt["granted"] = ["*"]
                 allow_envs = (mode != "plan")
                 allow_agents = (mode != "plan")
-            lmode = (identity.settings_section("learning") or {}).get("mode", "on")
+            lmode = str((identity.effective() or {}).get("learning.mode")
+                        or (identity.settings_section("learning") or {}).get("mode", "on"))
             library = None if lmode == "off" else {
                 "path": str(identity.library),
                 "learn": "off",
@@ -2794,10 +3131,18 @@ class Service:
                 authority=authority, mode=mode,
             )
 
+        has_model = False
+        try:
+            model_config(identity.model_entry())
+            has_model = True
+        except Exception:
+            has_model = False
+
         return Life(identity, connection=connection, model=chat_model,
                     model_config=lambda name=None: model_config(name or identity.model_entry()),
                     runner_factory=runner_factory,
-                    is_run_alive=lambda run_id: self.server.conversations.resolve(run_id) is not None)
+                    is_run_alive=lambda run_id: self.server.conversations.resolve(run_id) is not None,
+                    orient_on_start=has_model)
 
     def start(self) -> None:
         first()  # a new user has the identity `default` from the first start on
