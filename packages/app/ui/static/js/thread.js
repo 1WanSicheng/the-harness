@@ -27,7 +27,24 @@ let saving = null
 let drawnAt = null // chat + records stamp the timeline was last drawn for
 let activeChat = '' // chat key currently owned by the transcript/timeline
 let timelineSeq = 0 // monotonic token invalidating stale async timeline renders
+let draggingSelection = false
+let deferredApp = null
 let timerHandle = null // 1s DOM-only ticker for [data-since] spans (t3code tickTextContent pattern)
+
+function selectionInTail(feed, fromIndex) {
+    if (typeof getSelection !== 'function') return false
+    const sel = getSelection()
+    if (!sel || sel.isCollapsed || !sel.rangeCount) return false
+    const nodes = [sel.anchorNode, sel.focusNode].filter(Boolean)
+    if (!nodes.length) return false
+    for (let i = fromIndex; i < feed.children.length; i++) {
+        const child = feed.children[i]
+        if (child && typeof child.contains === 'function' && nodes.some((n) => child.contains(n))) return true
+    }
+    return false
+}
+
+const isLiveHtml = (s) => /class="pe (say live|think|acts)"/.test(s || '')
 
 const distance = (feed) => feed.scrollHeight - feed.scrollTop - feed.clientHeight
 const detailsIn = (row) => {
@@ -250,6 +267,28 @@ export function reconcileFeed(feed, html) {
 
     const grew = html.length > old.length
     const prior = new Set(old.slice(k))
+    const canPatch = typeof document !== 'undefined' && typeof document.createElement === 'function' && typeof feed.replaceChild === 'function'
+    if (!canPatch) {
+        const openState = new Map()
+        for (let i = k; i < feed.children.length; i++) {
+            detailsIn(feed.children[i]).forEach((d, j) => {
+                openState.set(d.getAttribute('data-dk') || `row:${i}:${j}`, !!d.open)
+            })
+        }
+        while (feed.children.length > k) feed.lastElementChild.remove()
+        feed.insertAdjacentHTML('beforeend', html.slice(k).join(''))
+        for (let i = k; i < feed.children.length; i++) {
+            if (i < old.length || prior.has(html[i])) feed.children[i].classList.add('still')
+            if (openState.size) {
+                detailsIn(feed.children[i]).forEach((d, j) => {
+                    const dk = d.getAttribute('data-dk') || `row:${i}:${j}`
+                    if (openState.has(dk) && !!d.open !== openState.get(dk)) d.open = openState.get(dk)
+                })
+            }
+        }
+        feed._rows = html
+        return { changed: true, grew }
+    }
     const shared = Math.min(old.length, html.length)
     for (let i = k; i < shared; i++) {
         if (old[i] === html[i]) continue
@@ -291,6 +330,27 @@ export function frameHtml() {
 
 export function mount(app) {
     const feed = $('.pg-feed')
+    const flushDeferred = () => {
+        if (!deferredApp) return
+        const next = deferredApp
+        deferredApp = null
+        draw(next)
+    }
+    feed.addEventListener('pointerdown', (e) => { if (e.button === 0) draggingSelection = true })
+    const endDrag = () => {
+        if (!draggingSelection) return
+        draggingSelection = false
+        flushDeferred()
+    }
+    if (typeof addEventListener === 'function') {
+        addEventListener('pointerup', endDrag)
+        addEventListener('pointercancel', endDrag)
+    }
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+        document.addEventListener('selectionchange', () => {
+            if (deferredApp && !draggingSelection) flushDeferred()
+        })
+    }
     feed.addEventListener('scroll', () => {
         follow = distance(feed) < NEAR
         if (follow) unseen = false
@@ -343,6 +403,7 @@ export function draw(app) {
     const first = feed.dataset.chat !== chatKey
     activeChat = chatKey
     if (first) {
+        deferredApp = null; draggingSelection = false
         feed.innerHTML = ''; feed._rows = []; feed.dataset.chat = chatKey
         restore = positions.get(app); follow = !restore; unseen = false; waiting = new Set(); drawnAt = null
         timelineSeq += 1
@@ -371,6 +432,17 @@ export function draw(app) {
         // at work with nothing of it to show yet; an action in progress or a request waiting for the owner says so itself
         else if (busy && !liveInTask && !/class="oc pending"|card ask waiting/.test(html[insertAt - 1] || '')) html.splice(insertAt, 0, working())
         if (!html.length) html.push(emptyState(app))
+    }
+    // Preserve active text selection during streaming updates (avoid wiping user drag/selection)
+    const old = feed._rows || []
+    let k = 0
+    while (k < old.length && k < html.length && old[k] === html[k]) k++
+    if (k < old.length || k < html.length) {
+        if (!first && (draggingSelection || (selectionInTail(feed, k) && isLiveHtml(old[k]) && isLiveHtml(html[k])))) {
+            deferredApp = app
+            return
+        }
+        deferredApp = null
     }
     // Reconcile changed rows in-place (preserving DOM identity, <details> state, and preventing rise flicker)
     const { changed, grew } = reconcileFeed(feed, html)
