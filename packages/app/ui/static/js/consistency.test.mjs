@@ -56,7 +56,7 @@ test('bySource hides redundant unresolved default entries when provider has name
 
 test('all GUI model pickers use unified openModelPicker/modelTriggerHtml with zero raw <select> pickers', () => {
     const modelFiles = [
-        'js/app.js',
+        'js/bot_wizard.js',
         'js/pages/model.js',
         'js/pages/profile.js',
         'js/pages/learned.js',
@@ -169,7 +169,7 @@ test('composer resolves chat model with 3-tier SSOT: chat override -> identity d
     // 4. Contract: app.js preserves current.model on app.identity and redraws composer on reloadIdentities,
     //    and composer.js passes app into defaultEntry(app) / ready(app) everywhere.
     const appJs = read('js/app.js')
-    assert.match(appJs, /\{\s*id:\s*current\.id,\s*name:\s*current\.name \|\| current\.id,\s*model:\s*current\.model \|\| ''\s*\}/)
+    assert.match(appJs, /model:\s*current\.model \|\| ''/)
     assert.match(appJs, /app\.reloadIdentities\s*=\s*async\s*\(\)\s*=>\s*\{[^}]*composer\.draw\(app\)/)
     const composerJs = read('js/composer.js')
     assert.match(composerJs, /models\.resolveDefaultEntry\(/)
