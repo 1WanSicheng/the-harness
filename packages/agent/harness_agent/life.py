@@ -682,6 +682,7 @@ class Life:
                 "id": row["id"],
                 "kind": row["kind"],
                 "title": row.get("title") or row["id"],
+                "proactive": places_module.proactive(self.identity, row),
                 **({"folder": row["folder"]} if row.get("folder") else {}),
                 **({"git": git_info} if git_info else {}),
             }
@@ -1392,6 +1393,10 @@ class Life:
                 return
         except (OSError, ValueError):
             pass
+        try:
+            has_mem = bool((self.identity.memory(private=True) or {}).get("entries"))
+        except Exception:
+            has_mem = False
         ev = {
             "kind": "world.ready",
             "scope": "world",
@@ -1400,8 +1405,16 @@ class Life:
             "addressed": False,
             "data": {
                 "first_start": True,
+                "has_user_profile": self._user_profile_populated(),
+                "has_memory": has_mem,
                 "places": [
-                    {"id": p.id, "kind": p.kind, "title": p.row.get("title") or p.id, "online": p.online}
+                    {
+                        "id": p.id,
+                        "kind": p.kind,
+                        "title": p.row.get("title") or p.id,
+                        "online": p.online,
+                        "proactive": places_module.proactive(self.identity, p.row),
+                    }
                     for p in self.places.values()
                 ],
             },
@@ -1940,7 +1953,8 @@ class Life:
             session.make_checkpoint = lambda chat=chat: self._checkpoint_for(chat)
             session.approval_handler = self._session_approval(chat, row)
             session.has_out_of_band_title = lambda chat=chat: self._has_out_of_band_title(chat)
-            session.extras = {"intend": lambda request, chat=chat: self.intend(chat, request),
+            session.extras = {"state": lambda request=None, chat=chat: self.state_snapshot(chat),
+                              "intend": lambda request, chat=chat: self.intend(chat, request),
                               "persona": lambda request, chat=chat: self.persona(chat, request),
                               "place_policy": lambda request, chat=chat: self.place_policy(chat, request),
                               "reaction": lambda request, chat=chat: self.owner_reaction(chat, request),
@@ -1951,6 +1965,92 @@ class Life:
                     session.extras[name[7:]] = (lambda request, chat=chat, hook=hook: hook(chat, request))
             self.sessions[chat] = session
         return session
+
+    def _user_profile_populated(self) -> bool:
+        """True if USER.md contains real owner information beyond the blank default template."""
+        from .state import TEMPLATES
+
+        path = self.identity.directory / "USER.md"
+        if not path.is_file():
+            return False
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            return False
+        if not text:
+            return False
+        template = str(TEMPLATES.get("USER.md") or "").strip()
+        return text != template
+
+    def state_snapshot(self, chat: str = MAIN) -> dict:
+        """Single source of truth read-only snapshot of live resident Life state,
+        consumed identically by API (`life.state`, `facts`, `reflexes()`) and ACP (`life_state`)."""
+        view_facts = dict(self._view().get("facts") or {})
+        nodes = list(self.tree.data.get("nodes") or ())
+        try:
+            budget = self.identity.account().day()
+        except Exception:
+            budget = {}
+        try:
+            has_mem = bool((self.identity.memory(private=True) or {}).get("entries"))
+        except Exception:
+            has_mem = False
+        return {
+            "identity": self.identity.id,
+            "name": self.identity.name,
+            "chat": chat,
+            "chat_mode": self._chat_mode(chat),
+            "authority": self.levels.get(chat, "own"),
+            "proactive_mode": view_facts.get("proactive_mode"),
+            "learning_mode": view_facts.get("learning_mode"),
+            "paused": bool(self.paused),
+            "paused_own": bool(self.paused_own),
+            "asleep": bool(view_facts.get("asleep")),
+            "pace_ok": bool(view_facts.get("pace_ok")),
+            "has_user_profile": self._user_profile_populated(),
+            "has_memory": has_mem,
+            "facts": view_facts,
+            "places": [
+                {
+                    "id": p.id,
+                    "kind": p.kind,
+                    "title": p.row.get("title") or p.id,
+                    **({"folder": p.row.get("folder")} if p.row.get("folder") else {}),
+                    "online": bool(p.online),
+                    "proactive": places_module.proactive(self.identity, p.row),
+                }
+                for p in self.places.values()
+            ],
+            "intentions": [row for row in self.intentions if row.get("chat") == chat],
+            "tree": {
+                "total": len(nodes),
+                "enabled": sum(1 for n in nodes if n.get("enabled", True)),
+                "learned": sum(1 for n in nodes if n.get("source") == "learned"),
+                "summary": self.tree.describe(),
+            },
+            "tree_nodes": [
+                {
+                    "name": n.get("name"),
+                    "under": n.get("under"),
+                    "enabled": bool(n.get("enabled", True)),
+                    "source": n.get("source", "builtin"),
+                    "about": n.get("about", ""),
+                    "when": n.get("when"),
+                    "do": n.get("do"),
+                }
+                for n in nodes
+            ],
+            "skills": [
+                {
+                    "name": s["name"],
+                    "evidence": s.get("evidence"),
+                    "description": (s.get("description") or "")[:120],
+                }
+                for s in self.learning.skills()
+                if not s.get("archived")
+            ],
+            "budget": budget,
+        }
 
     def notes(self, chat, *, job_kind="owner", native_agent=False) -> str:
         """What the model is told beside the chat: operational state, tree of reactions,
@@ -2013,14 +2113,16 @@ class Life:
                              'artifact with life.write_artifact(name="implementation_plan.md", title="...", '
                              'summary="...", content="# ...", request_approval=True) so the owner can review the .md '
                              'file directly (do not create artifacts for short Q&A).')
-        bound = self.places.get(meta.get("place")) if meta.get("kind") == "new" else None
+        bound = self.places.get(meta.get("place")) if meta.get("kind") in ("new", "place") else None
         if bound is not None:
             copied = meta.get("copy") or {}
+            bound_proactive = places_module.proactive(self.identity, bound.row)
             if bound.kind == "ssh":
                 tgt = bound.row.get("target") or bound.row.get("host") or bound.id
                 rfolder = bound.row.get("folder") or "~"
                 lines.append(
-                    f"Your owner opened this chat on the remote SSH project {bound.id} ({tgt}:{rfolder}): "
+                    f"This chat is bound to the remote SSH project {bound.id} ({tgt}:{rfolder}, "
+                    f"proactive policy: {bound_proactive}): "
                     f"workspace tasks (read_file, write_file, run_command) execute directly on that remote SSH host "
                     f"inside {rfolder} with the remote user's login PATH; you do not need to prefix commands with ssh."
                 )
@@ -2039,9 +2141,9 @@ class Life:
                 except Exception:
                     pass
             else:
-                lines.append(f"Your owner opened this chat on the place {bound.id} ({bound.row.get('title') or bound.id}"
-                             + (f", the folder {bound.row['folder']}" if bound.row.get("folder") else "") + "): a task "
-                             "you give here runs there unless it names another place."
+                lines.append(f"This chat is bound to the place {bound.id} ({bound.row.get('title') or bound.id}"
+                             + (f", folder {bound.row['folder']}" if bound.row.get("folder") else "")
+                             + f", proactive policy: {bound_proactive}): workspace tools run there by default."
                              + (f" It runs in an isolated copy of that folder, {copied['folder']} (a git worktree on the "
                                 f"branch {copied['branch']}): nothing changes in the folder itself until that branch is "
                                 "merged, so say so when you report what was done." if copied.get("folder") else ""))
@@ -2623,17 +2725,34 @@ class Life:
             place_obj = self.places.get(place_id) if place_id else None
             primary = next((e for e in reversed(events or ()) if isinstance(e, dict) and e.get("kind")), None)
             rows = [r for r in self.chats.read(chat) if r.get("time", 0) >= started]
-            skills_used = sorted({
-                str(r.get("skill")) for r in rows
-                if r.get("event") == "task_step" and r.get("kind") == "skill" and r.get("skill")
-            })
-            verbs_used = sorted({
-                str(r.get("verb")) for r in rows
-                if r.get("event") == "action" and r.get("verb")
-            })
+            learned_names = {s["name"] for s in self.learning.skills() if not s.get("archived") and s.get("name")}
+            used_skills: set[str] = set()
+            verbs_set: set[str] = set()
+            for r in rows:
+                ev_kind_row = r.get("event")
+                if ev_kind_row == "task_step" and r.get("kind") == "skill" and r.get("skill"):
+                    used_skills.add(str(r["skill"]))
+                elif ev_kind_row == "action" and r.get("verb"):
+                    verb = str(r["verb"])
+                    verbs_set.add(verb)
+                    if verb == "read_skill" and isinstance(r.get("args"), dict) and r["args"].get("name"):
+                        used_skills.add(str(r["args"]["name"]))
+                    elif verb in learned_names:
+                        used_skills.add(verb)
+                elif ev_kind_row == "outcome" and isinstance(r.get("verb"), str) and r["verb"].startswith("skill "):
+                    sname = r["verb"][6:].strip()
+                    if sname:
+                        used_skills.add(sname)
+            skills_used = sorted(used_skills)
+            verbs_used = sorted(verbs_set)
+            # Introspective/meta-only verbs (checking state, recalling/remembering a quiet note,
+            # calling end_turn_silent) without any visible reply or external action/skill mean
+            # the autonomous decision on the world event was silence (`silent_done`).
+            _internal_verbs = frozenset({"python", "state", "recall", "remember", "end_turn_silent", "intend"})
+            external_verbs = [v for v in verbs_used if v not in _internal_verbs]
             if answer:
                 decision = "replied"
-            elif skills_used or verbs_used:
+            elif skills_used or external_verbs:
                 decision = "acted"
             else:
                 decision = "silent_done"
@@ -3280,7 +3399,7 @@ Let your SOUL.md govern how you respond — every option below is an equal first
 - Perform read-only inspection or bounded work allowed by the place's proactive policy.
 - Leave a follow-up intention with life.intend(what="...", at="HH:MM" | in_minutes=N | after_event="...")
   or refine a recurring reaction rule with life.tree_evolve(...).
-- End silently with <done>brief reason</done> whenever silence fits your SOUL.md or nothing is needed.
+- End silently by calling end_turn_silent(reason="...") (or replying with <done>brief reason</done>) whenever silence fits your SOUL.md or nothing is needed.
 {budget} Autonomous mode: {proactive}. After this turn ends, only your tree of reactions runs at zero model cost."""
 
 WAKE_NATIVE = """You were woken autonomously by an observation or due item.

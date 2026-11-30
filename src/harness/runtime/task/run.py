@@ -256,11 +256,15 @@ class TaskRun:
         self._kernel_lock = threading.Lock()
         self.host_tools = None
         self.system_extra = None
+        self.turn_context = None
+        self._frozen_system_extra: str | None = None
+        self._last_turn_context: str = ""
         self.on_live = None
         self.on_turn_done = None
         self.turn_whose = "owner"
         self.spending_source = None
         self.approval_handler = None
+        self._silent_done_note: str | None = None
         self.idle_hibernate_seconds = None
         self.episode = None
         self.summary = None
@@ -422,7 +426,19 @@ class TaskRun:
             # (The roles' calls that judged without it are stale.)
             self._thoughts.cancel_where(
                 lambda item: item.role in ("verifier", "observer", "vlm", "pointer", "reflection"), "user message")
-            self._put("message", NEXT, (sender, text, parts))
+            # A new user/wake turn resets the per-turn system freeze and appends dynamic
+            # turn context chronologically onto this turn's input (never mutating message #0).
+            self._frozen_system_extra = None
+            model_text = text
+            if callable(self.turn_context):
+                try:
+                    tctx = str(self.turn_context() or "").strip()
+                except Exception:
+                    tctx = ""
+                if tctx and (tctx != self._last_turn_context or getattr(self, "turn_whose", "owner") != "owner"):
+                    self._last_turn_context = tctx
+                    model_text = f"[Current context]\n{tctx}\n\n---\n\n{text}" if text else f"[Current context]\n{tctx}"
+            self._put("message", NEXT, (sender, model_text, parts))
 
     def pause(self) -> None:
         """Pause: every unit of the model stops at its next execution step or wait, and
@@ -1077,6 +1093,23 @@ class TaskRun:
         name = str(request.get("name") or "")
         args = list(request.get("args") or ())
         kwargs = dict(request.get("kwargs") or {})
+        if namespace == "_harness" and name == "approve":
+            req = dict(args[0]) if args and isinstance(args[0], dict) else dict(kwargs)
+            with self._condition:
+                kernel_now, rev = self.kernel, self._revision
+            try:
+                accepted, reason = self._await_host_decision(
+                    req,
+                    lambda: (self.kernel is kernel_now and self._revision == rev
+                             and not self._closing and not self._interrupt),
+                )
+                reply = {"value": {"accepted": bool(accepted), "reason": str(reason or "")}}
+            except Exception as error:
+                reply = {"value": {"accepted": False, "reason": str(error) or type(error).__name__}}
+            kernel = self.kernel
+            if kernel is not None and identifier is not None:
+                kernel.answer(identifier, reply)
+            return
         tools = (self.host_tools or {}).get(namespace) or {}
         fn = tools.get(name) if isinstance(tools, dict) else None
         if not callable(fn):
@@ -1085,6 +1118,10 @@ class TaskRun:
         else:
             try:
                 value = fn(*args, **kwargs)
+                if (namespace == "life" and name == "end_turn_silent"
+                        and isinstance(value, dict) and value.get("silent")):
+                    with self._condition:
+                        self._silent_done_note = str(value.get("note") or "no reply needed")
                 reply = {"value": value}
                 self.trace.emit("host_tool", namespace=namespace, name=name, args=args, kwargs=kwargs, ok=True,
                                 result=value)
@@ -2256,7 +2293,11 @@ class TaskRun:
 
     def _tree_told(self) -> str:
         """What this turn is told of the tree of reflexes: what changed in it since the
-        model was last told (runtime/reactive/tree.py told)."""
+        model was last told (runtime/reactive/tree.py told). Resident Ghost Bot sessions
+        own their Behavior Tree at the host Life layer (`life.state()` / `turn_context`),
+        so never emit the empty episode-kernel reflex placeholder there."""
+        if isinstance(self.host_tools, dict) and "life" in self.host_tools:
+            return ""
         nodes = getattr(self, "_reflex_nodes", {})
         text = tree_told(nodes, getattr(self, "_reflex_told", {}))
         self._reflex_told = dict(nodes)
@@ -2750,6 +2791,9 @@ class TaskRun:
                     **({"sending": _sending(self.config.embodiment)} if _sending(self.config.embodiment) else {}),
                     # Sending commands the owner approved for this conversation (exact lines).
                     **({"granted": list(runtime["granted"])} if runtime.get("granted") else {}),
+                    # Route sensitive workspace actions (sending, writes) through the host's
+                    # canonical safety & approval mediator when one is attached.
+                    **({"host_approval": True} if callable(self.approval_handler) else {}),
                 }
                 self._kernel_factory = lambda: Kernel(
                     runtime.get("bootstrap", DEFAULT_BOOTSTRAP), kernel_opts,
@@ -2916,6 +2960,7 @@ class TaskRun:
         with self._condition:
             self._turns += 1
             self._turn_told = False
+            self._silent_done_note = None
             if self._turn_began is None:
                 self._turn_began, self._waited = time.perf_counter(), 0.0
                 self._calls_before = summary["model_calls"] + self.agents_usage["model_calls"]
@@ -3024,6 +3069,13 @@ class TaskRun:
             if ended := self._ended_by_unit(loop):
                 return ended
             self._deliver(loop)
+            with self._condition:
+                silent_note = self._silent_done_note
+                self._silent_done_note = None
+            if silent_note is not None:
+                self.result = None
+                self.trace.emit("done", note=silent_note)
+                return "done"
             if ended := self._ended_by_unit(loop):
                 return ended
             self._compact_if_due(loop)
@@ -3773,11 +3825,14 @@ class TaskRun:
             self._still_at_call = self._still()
         from copy import deepcopy
         history = deepcopy(messages)
-        extra_sys = ""
-        if callable(self.system_extra):
-            extra_sys = str(self.system_extra() or "")
-        elif isinstance(self.system_extra, str):
-            extra_sys = self.system_extra
+        if self._frozen_system_extra is None:
+            if callable(self.system_extra):
+                self._frozen_system_extra = str(self.system_extra() or "")
+            elif isinstance(self.system_extra, str):
+                self._frozen_system_extra = self.system_extra
+            else:
+                self._frozen_system_extra = ""
+        extra_sys = self._frozen_system_extra
         system = config.system_prompt + (("\n\n" + extra_sys) if extra_sys else "")
         thought = Thought("main", trigger, self.chat, system, request,
                           timeout=cap_timeout(None, self.seconds_left()), owner=self._who().get("who"),
