@@ -43,6 +43,7 @@ import * as sash from './sash.js'
 import * as contextmenu from './contextmenu.js'
 import { mountAttachments, openLightboxFromButton } from './attachments.js'
 import { exportChatMarkdown } from './export.js'
+import { syncWidgetThemes } from './widget.js'
 
 // Milliseconds between two reads of the open chat: while it is at work, and otherwise; of the
 // list, the life and the approvals; of usage and the models.
@@ -136,9 +137,14 @@ app.row = (chat = app.chat) => {
 }
 const row = () => app.row()
 
+app.widgetDraft = (text) => composer.loadText(text)
+app.widgetSend = (text) => composer.send(app, text)
+
 function theme(choice) {
     const system = matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark'
-    document.documentElement.dataset.theme = choice === 'light' || choice === 'dark' ? choice : system
+    const next = choice === 'light' || choice === 'dark' ? choice : system
+    document.documentElement.dataset.theme = next
+    syncWidgetThemes(next)
 }
 const narrow = () => matchMedia('(max-width: 699px)').matches
 
