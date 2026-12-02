@@ -90,3 +90,98 @@ test('isHiddenPlaceShell hides untouched connected project and disconnected orph
     assert.equal(sidebar.isHiddenPlaceShell(channelPlace, { projectIds, connectedPlaceIds, currentChat: 'main' }), false)
     assert.equal(sidebar.isHiddenPlaceShell({ chat: 'chat-1', kind: 'new', place: 'ssh-jd-weiyang' }, { projectIds, connectedPlaceIds, currentChat: 'main' }), false)
 })
+
+test('reorderProjectIds reorders visible projects while keeping hidden projects in original slots', () => {
+    const all = ['p1', 'p2', 'p3', 'p4']
+    // Full visible list: drag p3 before p1
+    assert.deepEqual(sidebar.reorderProjectIds(all, all, 'p3', 'p1', 'before'), ['p3', 'p1', 'p2', 'p4'])
+    // Drag p1 after p4
+    assert.deepEqual(sidebar.reorderProjectIds(all, all, 'p1', 'p4', 'after'), ['p2', 'p3', 'p4', 'p1'])
+    // No-op moves return null (dropping right where it already is)
+    assert.equal(sidebar.reorderProjectIds(all, all, 'p2', 'p1', 'after'), null)
+    assert.equal(sidebar.reorderProjectIds(all, all, 'p2', 'p3', 'before'), null)
+    assert.equal(sidebar.reorderProjectIds(all, all, 'p2', 'p2', 'before'), null)
+
+    // Filtered subset (p2 and p4 hidden): dragging p3 before p1 swaps only visible slots, preserving p2 and p4 positions
+    assert.deepEqual(sidebar.reorderProjectIds(all, ['p1', 'p3'], 'p3', 'p1', 'before'), ['p3', 'p2', 'p1', 'p4'])
+
+    // moveProjectByDelta moves up/down cleanly and blocks out-of-bounds
+    assert.deepEqual(sidebar.moveProjectByDelta(all, all, 'p2', -1), ['p2', 'p1', 'p3', 'p4'])
+    assert.deepEqual(sidebar.moveProjectByDelta(all, all, 'p2', 1), ['p1', 'p3', 'p2', 'p4'])
+    assert.equal(sidebar.moveProjectByDelta(all, all, 'p1', -1), null)
+    assert.equal(sidebar.moveProjectByDelta(all, all, 'p4', 1), null)
+})
+
+test('applyPlacesOrder reorders folder/ssh projects while preserving non-project place slots', () => {
+    const places = [
+        { id: 'p1', kind: 'folder' },
+        { id: 'qq', kind: 'qq' },
+        { id: 'p2', kind: 'ssh' },
+        { id: 'p3', kind: 'folder' },
+        { id: 'browser', kind: 'browser' },
+    ]
+    const next = sidebar.applyPlacesOrder(places, ['p3', 'p1', 'p2'])
+    assert.deepEqual(next.map((p) => p.id), ['p3', 'qq', 'p1', 'p2', 'browser'])
+    // Unlisted project preserved at end of project slots
+    const partial = sidebar.applyPlacesOrder(places, ['p2'])
+    assert.deepEqual(partial.map((p) => p.id), ['p2', 'qq', 'p1', 'p3', 'browser'])
+})
+
+test('toggleSearch opens and closes cleanly even when focus moves to the search button, and clears query', () => {
+    const makeClasses = () => {
+        const set = new Set()
+        return {
+            add: (c) => set.add(c),
+            remove: (c) => set.delete(c),
+            contains: (c) => set.has(c),
+            toggle: (c, force) => { if (force === undefined) { if (set.has(c)) set.delete(c); else set.add(c) } else if (force) set.add(c); else set.delete(c) },
+        }
+    }
+    const findEl = { value: '', classList: makeClasses(), focused: false, selected: false, focus() { this.focused = true }, select() { this.selected = true } }
+    const btnEl = { classList: makeClasses(), attrs: {}, setAttribute(k, v) { this.attrs[k] = String(v) } }
+    const prevDoc = globalThis.document
+    let refreshed = 0
+    globalThis.document = {
+        activeElement: btnEl,
+        querySelector(sel) {
+            if (sel === '.pg-find') return findEl
+            if (sel === '.pg-ic.search-btn') return btnEl
+            return null
+        },
+        querySelectorAll: () => [],
+    }
+    const fakeApp = {
+        showSide() {},
+        refreshList() { refreshed += 1 },
+        chats: [],
+        life: { places: [], busy: [] },
+        identity: { id: 'default', name: 'Harness' },
+    }
+    try {
+        // First click opens search, focuses input, and highlights button
+        assert.equal(sidebar.toggleSearch(fakeApp), true)
+        assert.equal(findEl.classList.contains('on'), true)
+        assert.equal(findEl.focused, true)
+        assert.equal(btnEl.classList.contains('on'), true)
+        assert.equal(btnEl.attrs['aria-pressed'], 'true')
+
+        // Simulate user typing a query, then clicking search button (focus is now on btnEl, NOT findEl)
+        findEl.value = 'git'
+        globalThis.document.activeElement = btnEl
+        assert.equal(sidebar.toggleSearch(fakeApp), false)
+        assert.equal(findEl.classList.contains('on'), false)
+        assert.equal(findEl.value, '')
+        assert.equal(btnEl.classList.contains('on'), false)
+        assert.equal(btnEl.attrs['aria-pressed'], 'false')
+        assert.equal(refreshed, 1)
+
+        // Opening again and pressing Escape while unfocused also closes cleanly
+        assert.equal(sidebar.toggleSearch(fakeApp), true)
+        globalThis.document.activeElement = null
+        assert.equal(sidebar.escape(fakeApp), true)
+        assert.equal(findEl.classList.contains('on'), false)
+        assert.equal(btnEl.attrs['aria-pressed'], 'false')
+    } finally {
+        globalThis.document = prevDoc
+    }
+})
