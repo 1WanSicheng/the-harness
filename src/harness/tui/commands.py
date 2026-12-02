@@ -1280,17 +1280,27 @@ class Commands:
             if row.get("status") in LIVE:
                 self._follow(await self._request(host.conversation, row["run"]))
                 return
+            ended = "This conversation has ended; a message starts a new one"
             if row.get("kind", "harness") == "harness":
                 # It goes on in its own session: its messages and facts, a new kernel.
-                self._background(self._continue, row["id"], None, (), self.generation)
-                return
+                try:
+                    # Not through _request: a resume that works switches the conversation (a
+                    # new generation), which _request would take for a cancelled wait.
+                    await asyncio.to_thread(self._continue, row["id"], None, (), self.generation)
+                    return
+                except Exception as error:  # noqa: BLE001 - the host's refusal comes as RemoteError
+                    if "kept no conversation" not in str(error):
+                        raise
+                    # It ended before it kept anything to go on from (it failed to start): its
+                    # record is shown as it was, instead of nothing.
+                    ended = "This conversation ended before it kept anything to continue; a message starts a new one"
             from ..core.episodes import Follow
 
             self._leave()
             for record in Follow(Path(row["directory"])).next() if row.get("directory") else []:
                 self.show(record)
             self.status = None
-            self.note("This conversation has ended; a message starts a new one")
+            self.note(ended)
 
         self.app.create_background_task(self._guarded(pick))
 
