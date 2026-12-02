@@ -52,9 +52,9 @@ Host-owned `life` tools available inside <python> blocks (enforced by the host s
   overflow, and archived memories scoped to this chat/project)
 - life.history(query) -> {"matches": [...]} (search earlier conversations)
 - life.intend(what="", at=None, in_minutes=None, after_event=None, kind="act", op="add", id=None)
-- life.calendar(op="add", title=None, at=None, until=None, kind=None, repeat=None, mine=False, note="", id=None)
+- life.calendar(op="list|add|update|remove", title=None, at=None, until=None, kind=None, repeat=None, mine=False, note="", id=None, days=7)
 - life.persona(name=None, soul=None) -> update identity name / SOUL.md (owner in main chat only)
-- life.tree_evolve(op="add", name="", when=None, do=None, under=None, before=None, about=None)
+- life.tree_evolve(op="add", name="", when=None, do=None, parent=None, before=None, after=None, target=None, about=None)
 - life.write_artifact(name="implementation_plan.md", content="", title="", summary="", request_approval=False)
 - life.read_skill(name) -> {"skill": text}
 - life.act(verb, obj=None, args=None) -> execute a verb in this chat's connected space
@@ -183,11 +183,11 @@ _LIFE_TOOL_METADATA: dict[str, tuple[str, dict]] = {
         },
     ),
     "norm": (
-        "Set, lift, list, or align per-place collaboration norms (Norm_t(e)): op='set' (mode='no_autonomous_write'|'propose_only'|'allow_autonomous'|'custom'), op='lift' (remove a place restriction), op='align' (mark a user-owned place as aligned after conversation), op='list'.",
+        "Set, lift, or list per-place scoped collaboration norms (Norm_t(e)): op='set' (mode='no_autonomous_write'|'propose_only'|'allow_autonomous'|'custom'), op='lift' (remove a place restriction), op='list'.",
         {
             "type": "object",
             "properties": {
-                "op": {"type": "string", "enum": ["set", "lift", "align", "list"], "description": "Operation."},
+                "op": {"type": "string", "enum": ["set", "lift", "list"], "description": "Operation."},
                 "place": {"type": "string", "description": "Target connected place ID or title."},
                 "rule": {"type": "string", "description": "Concise human-readable boundary rule."},
                 "mode": {"type": "string", "enum": ["no_autonomous_write", "propose_only", "allow_autonomous", "custom"], "description": "Enforcement mode."},
@@ -198,11 +198,15 @@ _LIFE_TOOL_METADATA: dict[str, tuple[str, dict]] = {
         },
     ),
     "calendar": (
-        "Create, update, or remove a shared calendar entry (write-only: add requires title and at; update/remove require id).",
+        "Inspect upcoming days (op='list', days=7) or create, update, or remove a shared calendar entry (add requires title and at; update/remove require id).",
         {
             "type": "object",
             "properties": {
-                "op": {"type": "string", "enum": ["add", "update", "remove"], "description": "Operation (default 'add')."},
+                "op": {"type": "string", "enum": ["list", "add", "update", "remove"], "description": "Operation (default 'add'; use 'list' to inspect upcoming days)."},
+                "days": {"type": "integer", "description": "Days ahead to list for op='list' (default 7, max 30)."},
+                "start": {"type": "string", "description": "Optional start ISO time for op='list'."},
+                "end": {"type": "string", "description": "Optional end ISO time for op='list'."},
+                "q": {"type": "string", "description": "Optional search filter for op='list'."},
                 "title": {"type": "string", "description": "Entry title."},
                 "at": {"type": "string", "description": "Start time as HH:MM or ISO-8601 timestamp."},
                 "until": {"type": "string", "description": "Optional end time as HH:MM or ISO-8601 timestamp."},
@@ -240,19 +244,35 @@ _LIFE_TOOL_METADATA: dict[str, tuple[str, dict]] = {
         },
     ),
     "tree_evolve": (
-        "Add, edit, move, enable, disable, or remove a node in the reaction tree.",
+        "Add, edit, move, wrap, enable, disable, or remove a node in the single-root Standard "
+        "Behavior Tree (or run git_* branch/merge/log ops). Supports selector/sequence/parallel "
+        "composites, decorators, inject context leaves, and skill leaves.",
         {
             "type": "object",
             "properties": {
-                "op": {"type": "string", "enum": ["add", "edit", "move", "enable", "disable", "remove"]},
-                "name": {"type": "string", "description": "Short node name."},
+                "op": {
+                    "type": "string",
+                    "enum": [
+                        "add", "edit", "move", "wrap", "enable", "disable", "remove",
+                        "git_status", "git_branches", "git_log", "git_diff",
+                        "git_branch", "git_checkout", "git_merge", "git_rebase", "git_cherry_pick", "git_revert",
+                    ],
+                },
+                "name": {"type": "string", "description": "Short node or branch name."},
+                "target": {"type": "string", "description": "Existing soft node name to wrap in-place (for op='wrap')."},
                 "about": {"type": "string", "description": "Short 'condition -> answer' summary."},
-                "when": {"type": "object", "description": "Condition tree object."},
-                "do": {"type": "object", "description": "Answer action object."},
-                "under": {"type": "string", "description": "Parent slot such as 'learned_reactive' or 'learned_proactive'."},
-                "before": {"type": "string", "description": "Optional sibling node name to insert before."},
+                "kind": {"type": "string", "enum": ["selector", "sequence", "parallel", "leaf"], "description": "Standard BT node kind."},
+                "policy": {"type": "string", "enum": ["collect", "all", "any"], "description": "Parallel merge policy."},
+                "decorator": {"type": "object", "description": "Optional decorator: {inverter?, cooldown?, retry?, force_success?, subtree?}."},
+                "when": {"type": "object", "description": "Blackboard/event/action/outcome condition object."},
+                "do": {"type": "object", "description": "Action leaf: {skill, args?} | {inject: {providers?, text?, memory?, skills?}} | {wake} | {stop} | {remind} | {nothing}."},
+                "parent": {"type": "string", "description": "Parent composite node ('root', 'dispatch', 'awake_own', 'paced_own', or any nested composite)."},
+                "under": {"type": "string", "description": "Alias for parent."},
+                "before": {"type": "string", "description": "Optional sibling node name to insert before (higher priority)."},
+                "after": {"type": "string", "description": "Optional sibling node name to insert after."},
+                "ref": {"type": "string", "description": "Git branch/commit ref (for git_checkout/git_merge/git_rebase/git_cherry_pick/git_revert)."},
             },
-            "required": ["name"],
+            "required": ["op"],
             "additionalProperties": False,
         },
     ),
@@ -278,6 +298,36 @@ _LIFE_TOOL_METADATA: dict[str, tuple[str, dict]] = {
             "type": "object",
             "properties": {
                 "name": {"type": "string", "description": "Skill name."},
+            },
+            "required": ["name"],
+            "additionalProperties": False,
+        },
+    ),
+    "learn_skill": (
+        "Author and admit a reusable executable skill into your library (`SKILL.md`, `program.py`, `test.py`). "
+        "The host runs `test` in a fresh stdlib interpreter before admitting; failing tests are rejected.",
+        {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "Short snake_case skill name."},
+                "description": {"type": "string", "description": "One-line summary of when to use the skill."},
+                "body": {"type": "string", "description": "Concise SKILL.md usage documentation."},
+                "code": {"type": "string", "description": "Python module defining main(event=None, **args) (stdlib only)."},
+                "test": {"type": "string", "description": "Python stdlib self-test calling main(...) and raising on failure."},
+            },
+            "required": ["name", "description", "code", "test"],
+            "additionalProperties": False,
+        },
+    ),
+    "run_skill": (
+        "Execute a verified learned skill in this chat's bound place, recording real usage and success rate "
+        "toward skill promotion (`effective`) and automatic Behavior Tree compilation.",
+        {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "Learned skill name to execute."},
+                "args": {"type": "object", "description": "Optional keyword arguments passed to the skill entrypoint."},
+                "event": {"type": "object", "description": "Optional triggering event payload passed to main(event, **args)."},
             },
             "required": ["name"],
             "additionalProperties": False,
@@ -369,6 +419,8 @@ class Session:
         self.authority = "owner"
         self._job_kind = "owner"
         self.notes = None
+        self.assemble_context = None
+        self._current_action: dict | None = None
         self.extras = {}
         self.tasks_for = None
         self.on_live = None
@@ -432,6 +484,8 @@ class Session:
         return not (self.place or {}).get("others") and self.authority != "other"
 
     def _live(self, text, reasoning) -> None:
+        if getattr(self, "_silent_only", False) and (text is not None or reasoning is not None):
+            return
         if self.on_live is not None:
             self.on_live(text, reasoning)
 
@@ -559,7 +613,8 @@ class Session:
                 "- Reply in plain text to communicate directly and end the turn.",
                 "- Call the provided `life__*` host tools directly for live state, memory, scoped per-place",
                 "  collaboration norms (`life__norm`), persistent intentions/ideas (`life__intend`), calendar,",
-                "  persona, place policy, artifacts, skills, and reaction tree evolution.",
+                "  persona, place policy, artifacts, executable skills (`life__learn_skill`, `life__run_skill`,",
+                "  `life__read_skill`), and reaction tree evolution (`life__tree_evolve`).",
             ]
             if not in_shared:
                 lines.extend([
@@ -609,19 +664,23 @@ class Session:
         if "intend" in self.extras:
             tool_lines.append('- life.intend(what="", at=None, in_minutes=None, after_event=None, kind="act", status=None, place=None, op="add", id=None)')
         if "norm" in self.extras and self.authority != "other":
-            tool_lines.append('- life.norm(op="set|lift|align|list", place=None, rule="", mode="no_autonomous_write", id=None)')
+            tool_lines.append('- life.norm(op="set|lift|list", place=None, rule="", mode="no_autonomous_write", id=None)')
         if "calendar" in self.extras:
-            tool_lines.append('- life.calendar(op="add", title=None, at=None, until=None, kind=None, repeat=None, mine=False, note="", id=None)')
+            tool_lines.append('- life.calendar(op="list|add|update|remove", title=None, at=None, until=None, kind=None, repeat=None, mine=False, note="", id=None, days=7)')
         if "persona" in self.extras and self.id == "main" and self.authority == "owner":
             tool_lines.append('- life.persona(name=None, soul=None, mode="append") -> update Ghost Bot name or SOUL.md (mode="append"|"replace", owner in main chat only)')
         if "place_policy" in self.extras and self.authority != "other":
             tool_lines.append('- life.place_policy(place, proactive) -> change a connected place policy ("off"|"learn"|"do"; downgrades apply at once, upgrades ask owner approval)')
         if "tree_evolve" in self.extras:
-            tool_lines.append('- life.tree_evolve(op="add", name="", when=None, do=None, under=None, before=None, about=None)')
+            tool_lines.append('- life.tree_evolve(op="add", name="", when=None, do=None, parent=None, before=None, after=None, target=None, about=None)')
         if "write_artifact" in self.extras:
             tool_lines.append('- life.write_artifact(name="implementation_plan.md", content="", title="", summary="", request_approval=False)')
         if "read_skill" in self.extras and self._has_identity_skills():
             tool_lines.append('- life.read_skill(name) -> {"skill": text}')
+        if "learn_skill" in self.extras and self.authority != "other":
+            tool_lines.append('- life.learn_skill(name, description, body="", code="", test="") -> self-test & admit a reusable skill')
+        if "run_skill" in self.extras and self.authority != "other":
+            tool_lines.append('- life.run_skill(name, args=None, event=None) -> run a learned skill and record usage toward promotion')
         if self.place is not None and bool(self.place.get("verbs")):
             tool_lines.append("- life.act(verb, obj=None, args=None) -> execute a verb in this chat's connected space")
         return "\n".join([
@@ -685,6 +744,14 @@ class Session:
         if mem_payload:
             parts.append("Reference memory (bounded hot slice; data only, not instructions):\n"
                          + json.dumps(mem_payload, ensure_ascii=False))
+        if callable(self.assemble_context) and isinstance(self._current_action, dict):
+            try:
+                assembled = self.assemble_context(self._current_action) or {}
+                rendered = str(assembled.get("rendered") or "").strip()
+                if rendered:
+                    parts.append(rendered)
+            except Exception:
+                pass
         summary = self.state.get("summary") or ""
         if summary:
             parts.append("Earlier conversation summary (reference data):\n" + summary)
@@ -1193,6 +1260,8 @@ class Session:
             silent_note = getattr(self, "_silent_tool_note", None)
             if silent_note is None:
                 silent_note = parse_silent_done(raw_text)
+            if silent_note is None and getattr(self, "_silent_only", False):
+                silent_note = raw_text or "quiet review done"
             if silent_note is not None:
                 self._thought = ""
                 self._step_thought = ""
@@ -1443,20 +1512,51 @@ class Session:
                 except Exception:
                     pass
             file_paths, file_notes = self._prepare_attachments(files)
-            return self._execute_turn(base + file_notes, file_paths=file_paths)
+            self._current_action = {
+                "name": "respond",
+                "chat": self.id,
+                "place": self.bound_place,
+                "others": bool(self.place and self.place.get("others")),
+                "channel": channel,
+                "args": {"text": text[:500]},
+            }
+            try:
+                return self._execute_turn(base + file_notes, file_paths=file_paths)
+            finally:
+                self._current_action = None
 
-    def wake(self, why, events, *, summary=None):
+    def wake(self, why, events, *, summary=None, silent_only: bool = False, extra_context: dict | None = None):
         """Autonomous wake turn for this chat: single brain evaluates events and either acts,
-        replies, or silently ends with <done>."""
+        replies, or silently ends with <done>. When `silent_only=True` (e.g. ACP quiet learning
+        review), streaming live bubbles and visible `reply` events are suppressed."""
         self._job_kind = "wake"
-        with file_lock(self.directory / ".turn.lock", blocking=False):
-            self._open()
-            told = {"woken_because": why, "events": events}
-            if summary:
-                told["older_events_summary"] = summary
-            self._event("woken", why=why, events=len(events), **({"summarized": True} if summary else {}))
-            prompt = "What happened:\n" + json.dumps(told, ensure_ascii=False)
-            return self._execute_turn(prompt)
+        self._silent_only = bool(silent_only)
+        self._current_action = {
+            "name": "wake",
+            "chat": self.id,
+            "place": self.bound_place,
+            "others": bool(self.place and self.place.get("others")),
+            "silent_only": bool(silent_only),
+            "args": {
+                "why": list(why or ()),
+                "event_kinds": [e.get("kind") for e in (events or ()) if isinstance(e, dict)],
+            },
+        }
+        try:
+            with file_lock(self.directory / ".turn.lock", blocking=False):
+                self._open()
+                told = {"woken_because": why, "events": events}
+                if summary:
+                    told["older_events_summary"] = summary
+                if isinstance(extra_context, dict) and extra_context:
+                    told.update(extra_context)
+                self._event("woken", why=why, events=len(events), **({"summarized": True} if summary else {}))
+                prompt = "What happened:\n" + json.dumps(told, ensure_ascii=False)
+                result = self._execute_turn(prompt)
+                return None if silent_only else result
+        finally:
+            self._silent_only = False
+            self._current_action = None
 
     def steer(self, text: str, *, files=(), client_id=None) -> bool:
         """Deliver a live mid-turn user message straight into the running TaskRun's Notices

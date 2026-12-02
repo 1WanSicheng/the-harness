@@ -234,26 +234,44 @@ class PolicyCompiler:
         self,
         *,
         name: str,
-        when: dict[str, Any],
-        do: dict[str, Any],
-        under: str,
-        about: str,
+        when: dict[str, Any] | None,
+        do: dict[str, Any] | None,
+        under: str | None = None,
+        parent: str | None = None,
+        before: str | None = None,
+        after: str | None = None,
+        about: str = "",
+        kind: str | None = None,
+        policy: str | None = None,
+        decorator: dict[str, Any] | None = None,
         origin_chat: str = "main",
         require_matches: int = 0,
     ) -> dict[str, Any]:
-        """Validate a candidate through the 0-LLM Replay Precision Gate and admit via
-        `Tree.evolve(authority='own')`, respecting learning.mode (off/frozen/review_first/on)."""
+        """Validate and admit a candidate via `Tree.evolve(authority='own')`, respecting
+        learning.mode (off/frozen/review_first/on). Structural composites (`selector`/`sequence`/
+        `parallel`), `inject` leaves, and open `action` nodes bypass historical event
+        `replay_check` cleanly."""
         mode = self.life.learning.mode()
         if mode in ("frozen", "off"):
             return {"ok": False, "reason": f"learning mode is {mode}"}
-        traces = self.trace.read()
-        gate = replay_check(when, do, traces)
-        if not gate["ok"]:
-            return {"ok": False, "reason": gate["reason"], "replay": gate}
-        eff_min = max(require_matches, 1) if (isinstance(do, dict) and "nothing" in do and traces) else require_matches
-        if eff_min > 0 and gate["matched"] < eff_min:
-            return {"ok": False, "reason": f"insufficient replay matches ({gate['matched']} < {eff_min})",
-                    "replay": gate}
+        eff_parent = parent if parent is not None else under
+        is_structural_or_context = (
+            kind in ("selector", "sequence", "parallel")
+            or eff_parent == "root"
+            or (isinstance(do, dict) and "inject" in do)
+            or (isinstance(when, dict) and "action" in when)
+            or do is None
+        )
+        gate: dict[str, Any] = {"ok": True, "matched": 0, "agreed": 0, "precision": 1.0, "reason": "structural/context node"}
+        if not is_structural_or_context:
+            traces = self.trace.read()
+            gate = replay_check(when or {}, do or {}, traces)
+            if not gate["ok"]:
+                return {"ok": False, "reason": gate["reason"], "replay": gate}
+            eff_min = max(require_matches, 1) if (isinstance(do, dict) and "nothing" in do and traces) else require_matches
+            if eff_min > 0 and gate["matched"] < eff_min:
+                return {"ok": False, "reason": f"insufficient replay matches ({gate['matched']} < {eff_min})",
+                        "replay": gate}
         skills_map = {r["name"]: r for r in self.life.learning.skills()}
         places_map = {pid: {"kind": p.kind} for pid, p in self.life.places.items()}
         try:
@@ -263,8 +281,13 @@ class PolicyCompiler:
                 name=name,
                 when=when,
                 do=do,
-                under=under,
+                parent=eff_parent,
+                before=before,
+                after=after,
                 about=about,
+                kind=kind,
+                policy=policy,
+                decorator=decorator,
                 skills=skills_map,
                 places=places_map,
                 origin={"chat": origin_chat, "time": self.life.clock(), "compiler": "policy_compiler", "replay": gate},
@@ -279,7 +302,7 @@ class PolicyCompiler:
             kind="reaction",
             name=row["name"],
             evidence=row.get("evidence", "proposed"),
-            under=row.get("under"),
+            under=row.get("parent"),
             op="add",
             replay_precision=gate["precision"],
             replay_matched=gate["matched"],
@@ -289,9 +312,12 @@ class PolicyCompiler:
     def distill(self) -> dict[str, Any]:
         """0-LLM deterministic distillation of `decision-trace.jsonl` during idle consolidation:
         1. Silent filter compilation: same (place, event_kind) woken >= 3 times with >= 80%
-           `silent_done` and 0 negative feedback -> compile `{"nothing": True}` under `learned_proactive`.
+           `silent_done` and 0 negative feedback -> compile `{"nothing": True}` under `awake_own`
+           before `paced_own`.
         2. Skill takeover compilation: eligible skill invoked & succeeded >= 2 times on the same
-           (place, event_kind) -> compile `{"skill": s}` under `learned_proactive`."""
+           (place, event_kind) -> compile `{"skill": s}` under `awake_own` before `paced_own`."""
+        from .tree_git import SEED_NODE_NAMES
+
         mode = self.life.learning.mode()
         if mode in ("frozen", "off"):
             return {"frozen": True, "compiled": [], "rejected": []}
@@ -307,10 +333,15 @@ class PolicyCompiler:
                 continue
             groups.setdefault((row.get("place"), ev_kind), []).append(row)
 
-        existing_whens = [n.get("when") for n in self.life.tree.data.get("nodes", ()) if n.get("source") == "learned"]
+        existing_whens = [
+            n.get("when")
+            for n in self.life.tree.data.get("nodes", ())
+            if n.get("invariant") == "soft" and n.get("name") not in SEED_NODE_NAMES
+        ]
         skills_by_name = {r["name"]: r for r in self.life.learning.skills() if not r.get("archived")}
         compiled: list[str] = []
         rejected: list[dict[str, Any]] = []
+        before_target = "paced_own" if self.life.tree.node("paced_own") is not None else None
 
         for (place_id, ev_kind), rows in sorted(groups.items(), key=lambda kv: (str(kv[0][0] or ""), kv[0][1])):
             when: dict[str, Any] = {"event": ev_kind}
@@ -332,7 +363,8 @@ class PolicyCompiler:
                         name=name,
                         when=when,
                         do={"nothing": True},
-                        under="learned_proactive",
+                        parent="awake_own",
+                        before=before_target,
                         about=f"compiled silence filter for {ev_kind}" + (f" in {place_id}" if place_id else ""),
                         require_matches=SILENT_MIN_MATCHES,
                     )
@@ -355,11 +387,8 @@ class PolicyCompiler:
                 if count < SKILL_MIN_MATCHES:
                     continue
                 srow = skills_by_name[sname]
-                pkind = self.life.places[place_id].kind if place_id and place_id in self.life.places else None
                 ev_level = srow.get("evidence", "proposed")
-                if pkind == "folder" and EVIDENCE_RANK.get(ev_level, 0) < EVIDENCE_RANK["own_test"]:
-                    continue
-                if pkind != "folder" and ev_level != "effective":
+                if EVIDENCE_RANK.get(ev_level, 0) < EVIDENCE_RANK["own_test"]:
                     continue
                 name = _slug(f"auto_{sname}_{place_id or 'world'}")
                 if self.life.tree.node(name) is not None:
@@ -368,7 +397,8 @@ class PolicyCompiler:
                     name=name,
                     when=when,
                     do={"skill": sname},
-                    under="learned_proactive",
+                    parent="awake_own",
+                    before=before_target,
                     about=f"compiled skill reflex {sname} for {ev_kind}" + (f" in {place_id}" if place_id else ""),
                     require_matches=SKILL_MIN_MATCHES,
                 )

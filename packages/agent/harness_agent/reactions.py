@@ -1,320 +1,219 @@
-"""An identity's tree of reactions: the minimal initial behaviour tree (T_0) judged all the time.
+"""An identity's growing Standard Behavior Tree (Format 8, single-root + native Git).
 
-One behaviour tree per identity, saved in its folder (reactions.json, format 5) and judged by
-its life whenever the world changes or a time comes, from its root, at zero model cost (the
-core's Reflexes, runtime/reactive/tree.py, judges it: a selector at every place, the earlier
-first; a node whose condition holds is gone into, its narrower nodes first, then what it does
-itself). Position is priority: a node higher up interrupts what a lower one is doing as soon
-as its condition holds.
+Strictly follows textbook Standard Behavior Tree semantics (Colledanchise & Ögren /
+BehaviorTree.CPP / ROS 2 Nav2) with ZERO custom traversal dialects and ZERO `learned_*`
+container ghettos:
+  - Single canonical root (`root`, `Parallel[collect]`) and ONE universal `tick(root, B)`:
+      selector  (?)  left-to-right exclusive priority; short-circuits on first SUCCESS/RUNNING
+                     and halts any previously RUNNING right siblings.
+      sequence  (->) left-to-right ordered chain; re-evaluates preconditions every tick;
+                     returns first FAILURE/RUNNING, SUCCESS when all children succeed.
+      parallel  (=>) evaluates all enabled children in the same tick without short-circuiting;
+                     writes situated context (`inject` leaves) to the Blackboard while running
+                     safety and priority dispatch in the same standard tick.
+  - Standard decorators (optional `decorator` dict on any node):
+      inverter, cooldown (seconds), retry (max_attempts), force_success, subtree (target_name).
+  - Node Structural Equivalence:
+      Every node is a first-class citizen in one unified tree, differing ONLY in
+      `invariant` (`"hard"` vs `"soft"`). Any `soft` leaf or subtree can be edited, moved,
+      disabled, or wrapped in-place (`op="wrap"`) into arbitrarily deep semantic subtrees.
+  - Native Git Version Control (`<identity>/tree/.git/`):
+      One-file-per-node layout (`manifest.json` + `nodes/<name>.json`) with fractional
+      `(parent, order)` ordering so orthogonal extension & rule branches merge cleanly via
+      stock `git merge`. Runtime telemetry (`uses`, `done`, `failed`, `last`, `evidence`)
+      lives outside Git in `<identity>/tree-stats.json` so `git status` stays clean across
+      unlimited ticks.
+"""
+from __future__ import annotations
 
-A node has three parts:
-
-    condition   when it takes over:
-                  {"event": KIND or [KINDS] or "*", "match": {field: value or [values]}, "place"?: ID}
-                      an event of a place or internal life event (match reads event data first)
-                  {"outcome": [ENDS], "verb"?: VERB, "place"?: ID}   an ASP outcome ended so
-                  {"fact": NAME, "is"|"in"|"below"|"above"|"has": VALUE}
-                      a fact of the moment: working_in, owner_active, asleep, pace_ok,
-                      proactive_mode, learning_mode, paused, battery, hour
-                  {"all": [...]}, {"any": [...]}, {"not": {...}}
-    answer      one of five, and only these:
-                  {"skill": NAME, "args"?: {}}         call a builtin or verified learned skill
-                  {"wake": True | {whose, mode?}, "notify"?: KIND}  wake the model
-                  {"stop": True | "chat" | "all" | {"place_kind": K} | {"place": ID}, ...}
-                  {"remind": TEXT, "notify"?: KIND}    remind (and optionally notify) the owner
-                  {"nothing": True}                    suppress event at zero cost
-                a situation container node with nodes under it may have do=None (gate / slot).
-    position    the node it hangs under (`under`) and its place among the nodes there.
-
-Twenty-two minimal built-in core nodes (T_0: 6 gate/slot containers + 16 leaves, zero hardcoded
-wall-clock crons) ship with every identity and can be disabled by the owner, never deleted.
-Budget replenishment lives in the accounting/fact layer, experience consolidation is driven by
-unconsolidated pressure while idle, and digests belong on the calendar or on demand. Agent
-self-evolution (`evolve` with authority="own") is restricted to learned nodes inside the canonical
-extension slots (`learned_reactive`, `learned_proactive`) or owner-created non-core branches below
-`owner_message`, and must pass anti-lobotomy, non-shadowing, and evidence-gate checks."""
 from copy import deepcopy
+from dataclasses import dataclass, field
+import fnmatch
 import json
+from pathlib import Path
 import threading
 import time
+from typing import Any, Callable
 
 from harness.runtime.reactive.tree import Reflexes
 from harness.sdk import atomic_write
 from .state import read
+from .tree_git import (
+    FORMAT,
+    SEED_NODE_NAMES,
+    T_MIN_HARD_NODES,
+    TreeGitRepo,
+    _canonical_node_payload,
+    init_tree_repo,
+    load_nodes_from_dir,
+    remove_node_file,
+    write_node_file,
+)
 
-FORMAT = 5
-ANSWERS = ("skill", "wake", "stop", "remind", "nothing")
+# Standard Behavior Tree three-state return codes.
+SUCCESS = "SUCCESS"
+FAILURE = "FAILURE"
+RUNNING = "RUNNING"
+STATUSES = (SUCCESS, FAILURE, RUNNING)
+
+NODE_KINDS = ("selector", "sequence", "parallel", "leaf")
+PARALLEL_POLICIES = ("collect", "all", "any")
+INVARIANTS = ("hard", "soft")
+ANSWERS = ("skill", "inject", "wake", "stop", "remind", "nothing")
 NOTIFY_KINDS = ("approval", "limit", "failed", "login")
-SOURCES = ("builtin", "owner", "learned")
 EVIDENCE = ("builtin", "owner", "proposed", "own_test", "replayed", "effective")
 EVIDENCE_RANK = {"proposed": 0, "own_test": 1, "replayed": 2, "effective": 3}
+
+# Stateless read-only context providers P_ctx (0 token unless assembled by an `inject` leaf).
+CONTEXT_PROVIDERS = (
+    "wake_envelope",
+    "clock",
+    "budget",
+    "calendar",
+    "intentions",
+    "places",
+    "norms",
+    "tree_outline",
+    "place_verbs",
+    "plan_contract",
+)
+# Providers restricted by L4 safety boundary when `chat_others == True` (Theorem 3.1 defense-in-depth).
+PRIVATE_CONTEXT_PROVIDERS = frozenset({
+    "wake_envelope",
+    "budget",
+    "calendar",
+    "intentions",
+    "places",
+    "norms",
+    "tree_outline",
+})
+
+# Canonical core facts documented for convenience; Blackboard fact paths are open-ended
+# (any dotted path such as `action.name`, `action.args.path`, `idle_seconds`, etc. is valid).
 FACTS = (
     "battery",
     "owner_active",
     "working_in",
     "asleep",
+    "sleep_notified",
     "paused",
+    "busy",
     "hour",
+    "hours_left_today",
+    "daily_budget",
+    "own_left_usd",
+    "own_budget_ratio",
     "pace_ok",
     "proactive_mode",
     "learning_mode",
+    "chat_mode",
+    "chat_others",
+    "has_pending_work",
+    "idle_seconds",
+    "chat_quiet_seconds",
+    "pending_review",
+    "unconsolidated_turns",
+    "unconsolidated_memories",
+    "since_consolidated",
 )
-EXTENSION_SLOTS = ("learned_reactive", "learned_proactive")
-EXTERNAL_CONSEQUENCE_PLACES = frozenset({"desktop", "browser", "space", "ssh"})
+
 PROTECTED_EVENTS = frozenset({
     "owner.message",
     "approval.waiting",
     "channel.login_expired",
-    "learning.consolidate_ready",
-    "chat.quiet",
     "sleep.deferred_ready",
-    "world.idle",
 })
 PROMOTE_USES, PROMOTE_RATE = 5, 0.8
 DEMOTE_USES, DEMOTE_RATE = 3, 0.25
 
-# The formally verified 22-node Zero-Cron Minimal Initial Behavior Tree (T_0):
-#   Tier 1 (1-4):  Immediate protection & critical alerts (0 LLM cost; active even when asleep)
-#   Tier 2 (5-9):  Owner & passive reactive layer (owner always reachable on reserve)
-#   Tier 3 (10-22): Own-budget energy cut-set (awake_own) -> deferred, learning, proactive, learn_only
-# Zero hardcoded wall-clock crons: budget replenishment is an accounting/fact-layer invariant,
-# consolidation triggers on experience pressure while idle, and explicit time commitments live
-# as dynamic data in Calendar and Intentions.
-BUILTIN = (
-    # --- Tier 1: Immediate Protection & Critical Alerts ---
-    {
-        "name": "desktop_yield",
-        "under": None,
-        "core": True,
-        "about": "owner active on desktop -> stop desktop work immediately",
-        "when": {"all": [
-            {"fact": "working_in", "has": "desktop"},
-            {"fact": "owner_active", "is": True},
-        ]},
-        "do": {"stop": {"place_kind": "desktop"}},
-    },
-    {
-        "name": "approval_waiting",
-        "under": None,
-        "core": True,
-        "about": "needs approval -> remind the owner",
-        "when": {"event": "approval.waiting"},
-        "do": {"remind": "An action waits for your approval", "notify": "approval"},
-    },
-    {
-        "name": "channel_login_expired",
-        "under": None,
-        "core": True,
-        "about": "channel login expired -> remind the owner",
-        "when": {"event": "channel.login_expired"},
-        "do": {"remind": "A channel login expired", "notify": "login"},
-    },
-    {
-        "name": "sleep_notice",
-        "under": None,
-        "core": True,
-        "about": "own budget exhausted -> notify the owner on entering asleep",
-        "when": {"fact": "asleep", "is": True},
-        "do": {
-            "remind": "Own budget reached; asleep until budget replenishes (still answering you)",
-            "notify": "limit",
-        },
-    },
-    # --- Tier 2: Owner & Passive Reactive Layer ---
-    {
-        "name": "owner_message",
-        "under": None,
-        "core": True,
-        "about": "direct message from owner -> owner turn (uses reserve if asleep)",
-        "when": {"event": "owner.message"},
-        "do": {"wake": {"whose": "owner", "mode": "turn"}},
-    },
-    {
-        "name": "owner_calendar_due",
-        "under": None,
-        "core": True,
-        "about": "owner-scheduled calendar entry due -> wake on owner reserve",
-        "when": {"event": "calendar.due", "match": {"by": "owner"}},
-        "do": {"wake": {"whose": "owner", "mode": "wake"}},
-    },
-    {
-        "name": "learned_reactive",
-        "under": None,
-        "core": True,
-        "slot": True,
-        "about": "learned passive reflexes (active when learning_mode != off)",
-        "when": {"not": {"fact": "learning_mode", "is": "off"}},
-        "do": None,
-    },
-    {
-        "name": "named",
-        "under": None,
-        "core": True,
-        "about": "named or aimed at it -> wake it",
-        "when": {"event": "*", "match": {"addressed": True}},
-        "do": {"wake": {"whose": "from_event", "mode": "wake"}},
-    },
-    {
-        "name": "action_failed",
-        "under": None,
-        "core": True,
-        "about": "an action ended failed or unknown -> notify & wake it",
-        "when": {"outcome": ["failed", "unknown"]},
-        "do": {"wake": {"whose": "from_outcome", "mode": "wake"}, "notify": "failed"},
-    },
-    # --- Tier 3: Own-Budget Hard Cut-Set (awake_own) ---
-    {
-        "name": "awake_own",
-        "under": None,
-        "core": True,
-        "about": "awake with own budget remaining (asleep == false)",
-        "when": {"fact": "asleep", "is": False},
-        "do": None,
-    },
-    {
-        "name": "deferred_wakeup",
-        "under": "awake_own",
-        "core": True,
-        "about": "budget replenished with sleep-deferred events -> wake to catch up",
-        "when": {"event": "sleep.deferred_ready"},
-        "do": {"wake": {"whose": "own", "mode": "wake"}},
-    },
-    {
-        "name": "learning_evolution",
-        "under": "awake_own",
-        "core": True,
-        "about": "learning & tree evolution active (frozen/off stops all mutation)",
-        "when": {"fact": "learning_mode", "in": ["on", "review_first", "replay_always"]},
-        "do": None,
-    },
-    {
-        "name": "dreaming",
-        "under": "learning_evolution",
-        "core": True,
-        "about": "unconsolidated experience ready while idle -> merge, archive, extract skills, audit tree, write DREAMS.md",
-        "when": {"all": [
-            {"fact": "owner_active", "is": False},
-            {"event": "learning.consolidate_ready"},
-        ]},
-        "do": {"skill": "builtin.dream"},
-    },
-    {
-        "name": "quiet_review",
-        "under": "learning_evolution",
-        "core": True,
-        "about": "chat quiet after a turn (within pace) -> lightweight review",
-        "when": {"all": [
-            {"fact": "pace_ok", "is": True},
-            {"event": "chat.quiet"},
-        ]},
-        "do": {"skill": "builtin.review"},
-    },
-    {
-        "name": "proactive_act",
-        "under": "awake_own",
-        "core": True,
-        "about": "proactive acting enabled (proactive_mode == on)",
-        "when": {"fact": "proactive_mode", "is": "on"},
-        "do": None,
-    },
-    {
-        "name": "learned_proactive",
-        "under": "proactive_act",
-        "core": True,
-        "slot": True,
-        "about": "learned proactive skills & triggers (zero-cost skills unthrottled by pace)",
-        "when": {"not": {"fact": "learning_mode", "is": "off"}},
-        "do": None,
-    },
-    {
-        "name": "proactive_wakes",
-        "under": "proactive_act",
-        "core": True,
-        "about": "within hourly own-budget pace (pace_ok == true)",
-        "when": {"fact": "pace_ok", "is": True},
-        "do": None,
-    },
-    {
-        "name": "agent_calendar_due",
-        "under": "proactive_wakes",
-        "core": True,
-        "about": "agent-scheduled calendar block due -> wake on own budget",
-        "when": {"event": "calendar.due", "match": {"by": "agent"}},
-        "do": {"wake": {"whose": "own", "mode": "wake"}},
-    },
-    {
-        "name": "intention_due",
-        "under": "proactive_wakes",
-        "core": True,
-        "about": "saved intention due (time or event) -> wake on own budget",
-        "when": {"event": "intention.due"},
-        "do": {"wake": {"whose": "own", "mode": "wake"}},
-    },
-    {
-        "name": "unhandled_world",
-        "under": "proactive_wakes",
-        "core": True,
-        "about": "unhandled world observation (not absorbed by learned reflexes above) -> wake System 2",
-        "when": {"event": "*", "match": {"scope": "world"}},
-        "do": {"wake": {"whose": "own", "mode": "wake"}},
-    },
-    {
-        "name": "idle_recheck",
-        "under": "proactive_wakes",
-        "core": True,
-        "about": "endogenous idle re-evaluation (exponentially backed off) -> wake System 2",
-        "when": {"event": "world.idle"},
-        "do": {"wake": {"whose": "own", "mode": "wake"}},
-    },
-    {
-        "name": "practice_due",
-        "under": "awake_own",
-        "core": True,
-        "about": "learn_only mode (within pace): practice intention or learning plan due -> wake",
-        "when": {"all": [
-            {"fact": "proactive_mode", "is": "learn_only"},
-            {"fact": "pace_ok", "is": True},
-            {"any": [
-                {"event": "intention.due", "match": {"kind": "practice"}},
-                {"event": "calendar.due", "match": {"by": "agent", "kind": "plan"}},
-            ]},
-        ]},
-        "do": {"wake": {"whose": "own", "mode": "wake"}},
-    },
-)
+_FACT_OPS = frozenset({
+    "is", "not_is", "in", "not_in", "has", "contains", "matches",
+    "below", "lte", "above", "gte", "exists",
+})
 
-# Legacy format-1/2/3 builtin names mapped to their format-4 equivalents on migration.
+# Legacy Format 1..7 builtin node names mapped to their Format 8 equivalents during migration.
 _LEGACY_BUILTIN_MAP = {
     "named": "named",
     "failed": "action_failed",
+    "action_failed": "action_failed",
     "approval": "approval_waiting",
+    "approval_waiting": "approval_waiting",
     "backlog_piled": "unhandled_world",
+    "unhandled_world": "unhandled_world",
+    "idle_recheck": "active_idle",
+    "active_idle": "active_idle",
+    "sleep_notice": "sleep_entered",
+    "sleep_entered": "sleep_entered",
+    "desktop_yield": "desktop_yield",
+    "channel_login_expired": "channel_login_expired",
+    "owner_message": "owner_message",
+    "owner_calendar_due": "owner_calendar_due",
+    "agent_calendar_due": "agent_calendar_due",
+    "deferred_wakeup": "deferred_wakeup",
+    "learning_evolution": "learning_evolution",
+    "dreaming": "dreaming",
+    "quiet_review": "quiet_review",
+    "intention_due": "intention_due",
+    "practice_due": "practice_due",
+    "ctx_owner_private": "base_context",
+    "ctx_autonomous_wake": "wake_context",
+    "ctx_plan_mode": "plan_mode_context",
+    "ctx_shared_space": "shared_space_context",
 }
 
+_LEGACY_DROPPED_SLOTS = frozenset({
+    "midnight_reset",
+    "morning_brief",
+    "context_assembly",
+    "ctx_private",
+    "ctx_learned",
+    "learned_reactive",
+    "learned_proactive",
+    "proactive_act",
+    "proactive_wakes",
+})
 
-def _default_nodes(now=None) -> list:
-    created = time.time() if now is None else now
-    rows = []
-    for node in BUILTIN:
-        row = {
-            **deepcopy(node),
-            "source": "builtin",
-            "evidence": "builtin",
-            "enabled": True,
-            "uses": 0,
-            "done": 0,
-            "failed": 0,
-            "created": created,
-        }
-        rows.append(row)
-    return rows
+
+def check_decorator(decorator: Any) -> dict | None:
+    """Validate optional standard Behavior Tree decorator specification."""
+    if decorator is None:
+        return None
+    if not isinstance(decorator, dict) or not decorator:
+        raise ValueError("decorator must be a nonempty object: inverter, cooldown, retry, force_success, or subtree")
+    allowed = {"inverter", "cooldown", "retry", "force_success", "subtree"}
+    unknown = set(decorator) - allowed
+    if unknown:
+        raise ValueError(f"unknown decorator key(s): {', '.join(sorted(unknown))}")
+    out: dict[str, Any] = {}
+    if "inverter" in decorator:
+        out["inverter"] = bool(decorator["inverter"])
+    if "force_success" in decorator:
+        out["force_success"] = bool(decorator["force_success"])
+    if "cooldown" in decorator:
+        cd = float(decorator["cooldown"])
+        if cd < 0:
+            raise ValueError("cooldown must be >= 0 seconds")
+        out["cooldown"] = cd
+    if "retry" in decorator:
+        attempts = int(decorator["retry"])
+        if attempts < 1 or attempts > 10:
+            raise ValueError("retry must be between 1 and 10")
+        out["retry"] = attempts
+    if "subtree" in decorator:
+        target = str(decorator["subtree"] or "").strip()
+        if not target:
+            raise ValueError("subtree decorator requires a target node name")
+        out["subtree"] = target
+    return out
 
 
 def check_condition(condition, depth=0) -> dict:
-    """A condition as kept: only the objective forms above."""
-    if depth > 8 or not isinstance(condition, dict) or len(condition) == 0:
-        raise ValueError("a condition is an object: event, outcome, fact, all, any or not")
+    """Validate an objective Blackboard/event/outcome/action condition (open-ended, schema-agnostic)."""
+    if depth > 12 or not isinstance(condition, dict) or len(condition) == 0:
+        raise ValueError("a condition is an object: always, event, outcome, action, fact, all, any or not")
     keys = set(condition)
+    if keys == {"always"}:
+        return {"always": bool(condition["always"])}
     if keys & {"all", "any"}:
         (name,) = keys & {"all", "any"}
         if keys != {name} or not isinstance(condition[name], list) or not condition[name]:
@@ -334,11 +233,21 @@ def check_condition(condition, depth=0) -> dict:
         if not isinstance(match, dict):
             raise ValueError("match is {field: value}")
         for k, v in match.items():
-            if isinstance(v, dict):
+            if isinstance(v, dict) and not (set(v) <= {"matches", "contains", "in", "not_is", "below", "above", "lte", "gte"}):
                 raise ValueError(
-                    f"match[{k!r}] must be a scalar or list of scalars, not a nested object; "
+                    f"match[{k!r}] must be a scalar, list, or operator dict; "
                     "match looks up keys directly inside event.data (e.g. {'ok': true}, not {'data': {'ok': true}})"
                 )
+        return dict(condition)
+    if "action" in keys:
+        if not keys <= {"action", "match", "place"}:
+            raise ValueError("an action condition is {action, match?, place?}")
+        verbs = condition["action"]
+        if not (isinstance(verbs, str) or (isinstance(verbs, list) and verbs and all(isinstance(v, str) for v in verbs))):
+            raise ValueError("action is an open verb string, a list of verbs, or *")
+        match = condition.get("match", {})
+        if not isinstance(match, dict):
+            raise ValueError("action.match is {field: value}")
         return dict(condition)
     if "outcome" in keys:
         if not keys <= {"outcome", "verb", "place"}:
@@ -348,33 +257,66 @@ def check_condition(condition, depth=0) -> dict:
             raise ValueError("outcome lists ends: done, refused, failed, cancelled, unknown")
         return dict(condition)
     if "fact" in keys:
-        if condition["fact"] not in FACTS:
-            raise ValueError(f"a fact is one of {', '.join(FACTS)}")
+        path = condition["fact"]
+        if not isinstance(path, str) or not path.strip():
+            raise ValueError("fact must be a nonempty Blackboard key or dotted path")
         ops = keys - {"fact"}
-        if len(ops) != 1 or not ops <= {"is", "in", "below", "above", "has"}:
-            raise ValueError("a fact condition has one of is, in, below, above, has")
+        if len(ops) != 1 or not ops <= _FACT_OPS:
+            raise ValueError(f"a fact condition has one operator from {', '.join(sorted(_FACT_OPS))}")
         if "in" in condition and not isinstance(condition["in"], (list, tuple)):
             raise ValueError("fact `in` requires a list of values")
+        if "not_in" in condition and not isinstance(condition["not_in"], (list, tuple)):
+            raise ValueError("fact `not_in` requires a list of values")
         return dict(condition)
-    raise ValueError("a condition is event, outcome, fact, all, any or not: an objective condition")
+    raise ValueError("a condition is always, event, outcome, action, fact, all, any or not")
 
 
 def check_answer(answer):
-    """An answer as kept: one of the five; stopping may come with reminding the owner, and
-    remind/wake/stop may declare one of the four R9 system notification kinds."""
+    """Validate an action leaf answer: skill, inject, wake, stop(+remind), remind, or nothing."""
     if answer is None:
         return None
     if not isinstance(answer, dict) or not answer:
-        raise ValueError("an answer is one of: call a skill, wake it, stop, remind the owner, or nothing")
+        raise ValueError("an answer is one of: skill, inject, wake, stop, remind, or nothing")
     kinds = set(answer) - {"args", "notify"}
-    valid = ({"skill"}, {"wake"}, {"stop"}, {"stop", "remind"}, {"remind"}, {"nothing"})
+    valid = ({"skill"}, {"inject"}, {"wake"}, {"stop"}, {"stop", "remind"}, {"remind"}, {"nothing"})
     if kinds not in valid or ("args" in answer and kinds != {"skill"}):
-        raise ValueError("an answer is one of: call a skill, wake it, stop, remind the owner, or nothing "
+        raise ValueError("an answer is one of: skill, inject, wake, stop, remind, or nothing "
                          "(stopping may come with a reminder)")
     if "notify" in answer and answer["notify"] not in NOTIFY_KINDS:
         raise ValueError(f"notify is one of {', '.join(NOTIFY_KINDS)}")
     if "skill" in answer and (not isinstance(answer["skill"], str) or not answer["skill"].strip()):
         raise ValueError("skill names the skill to call")
+    if "inject" in answer:
+        inj = answer["inject"]
+        if isinstance(inj, str):
+            if not inj.strip():
+                raise ValueError("inject text must be nonempty")
+            return {**answer, "inject": {"text": inj.strip()}}
+        if isinstance(inj, dict):
+            text = str(inj.get("text") or "").strip()
+            mem = inj.get("memory") or []
+            sk = inj.get("skills") or []
+            provs = inj.get("providers") or []
+            if not isinstance(mem, list) or not isinstance(sk, list) or not isinstance(provs, list):
+                raise ValueError("inject.providers, inject.memory, and inject.skills must be lists of strings")
+            cleaned_provs = [str(p).strip() for p in provs if str(p).strip()]
+            unknown_provs = [p for p in cleaned_provs if p not in CONTEXT_PROVIDERS]
+            if unknown_provs:
+                raise ValueError(
+                    f"unknown inject provider(s): {', '.join(unknown_provs)} "
+                    f"(allowed: {', '.join(CONTEXT_PROVIDERS)})"
+                )
+            if not text and not mem and not sk and not cleaned_provs:
+                raise ValueError("inject must specify providers, text, memory, or skills")
+            cleaned = {
+                **({"providers": cleaned_provs} if cleaned_provs else {}),
+                **({"text": text} if text else {}),
+                **({"memory": [str(m).strip() for m in mem if str(m).strip()]} if mem else {}),
+                **({"skills": [str(s).strip() for s in sk if str(s).strip()]} if sk else {}),
+                **({"id": str(inj["id"]).strip()} if inj.get("id") else {}),
+            }
+            return {**answer, "inject": cleaned}
+        raise ValueError("inject is a string or {providers?, text?, memory?, skills?, id?}")
     if "remind" in answer and not isinstance(answer["remind"], str):
         raise ValueError("remind is the text to remind the owner with")
     if "wake" in answer:
@@ -400,15 +342,56 @@ def check_answer(answer):
     return dict(answer)
 
 
-def _value(view, path):
-    value = view
+def _value(obj: Any, path: str) -> Any:
+    """Resolve a flat key or dotted path on nested dicts."""
+    if not isinstance(obj, dict):
+        return None
+    if path in obj:
+        return obj[path]
+    cur: Any = obj
     for part in path.split("."):
-        value = value.get(part) if isinstance(value, dict) else None
-    return value
+        cur = cur.get(part) if isinstance(cur, dict) else None
+    return cur
 
 
-def holds(condition, view) -> bool:
-    """Whether `condition` holds on `view` ({event?, facts, now})."""
+def _match_value(have: Any, wanted: Any) -> bool:
+    if isinstance(wanted, list):
+        return have in wanted
+    if isinstance(wanted, dict):
+        if "matches" in wanted:
+            pat = str(wanted["matches"])
+            if isinstance(have, (list, tuple, set)):
+                return any(fnmatch.fnmatch(str(item), pat) for item in have)
+            return have is not None and fnmatch.fnmatch(str(have), pat)
+        if "contains" in wanted:
+            needle = wanted["contains"]
+            if isinstance(have, str):
+                return str(needle).lower() in have.lower()
+            if isinstance(have, (list, tuple, set)):
+                return needle in have
+            return False
+        if "in" in wanted:
+            return have in wanted["in"]
+        if "not_is" in wanted:
+            return have != wanted["not_is"]
+        if have is None:
+            return False
+        if "below" in wanted:
+            return have < wanted["below"]
+        if "lte" in wanted:
+            return have <= wanted["lte"]
+        if "above" in wanted:
+            return have > wanted["above"]
+        if "gte" in wanted:
+            return have >= wanted["gte"]
+        return False
+    return have == wanted
+
+
+def holds(condition: dict, view: dict) -> bool:
+    """Evaluate a pure read-only Condition against Blackboard `view` ({event?, action?, facts, now})."""
+    if "always" in condition:
+        return bool(condition["always"])
     if "all" in condition:
         return all(holds(part, view) for part in condition["all"])
     if "any" in condition:
@@ -425,20 +408,35 @@ def holds(condition, view) -> bool:
         if condition.get("place") and event.get("place") != condition["place"]:
             return False
         data = event.get("data") or {}
-        for field, wanted in (condition.get("match") or {}).items():
+        for field_name, wanted in (condition.get("match") or {}).items():
             # Host envelope `scope` is strictly trusted and NEVER read from untrusted event data.
-            if field == "scope":
+            if field_name == "scope":
                 have = event.get("scope")
             else:
-                # Envelope `kind` is matched by condition["event"]; match checks payload data first
-                # and falls back to envelope attributes (`addressed`, `place`, `by`) when absent.
-                have = _value(data, field)
-                if have is None and field in ("addressed", "place", "by"):
-                    have = event.get(field)
-            if isinstance(wanted, list):
-                if have not in wanted:
-                    return False
-            elif have != wanted:
+                have = _value(data, field_name)
+                if have is None and field_name in ("addressed", "place", "by", "source"):
+                    have = event.get(field_name)
+            if not _match_value(have, wanted):
+                return False
+        return True
+    if "action" in condition:
+        act = view.get("action")
+        if act is None:
+            act = (view.get("facts") or {}).get("action")
+        if not isinstance(act, dict):
+            return False
+        verb = act.get("name") or act.get("verb") or ""
+        verbs = condition["action"]
+        if verbs != "*" and verb not in ([verbs] if isinstance(verbs, str) else verbs):
+            return False
+        if condition.get("place") and act.get("place") != condition["place"]:
+            return False
+        args = act.get("args") if isinstance(act.get("args"), dict) else {}
+        for field_name, wanted in (condition.get("match") or {}).items():
+            have = _value(args, field_name)
+            if have is None:
+                have = _value(act, field_name)
+            if not _match_value(have, wanted):
                 return False
         return True
     if "outcome" in condition:
@@ -448,29 +446,66 @@ def holds(condition, view) -> bool:
             return False
         return not condition.get("place") or event.get("place") == condition["place"]
     if "fact" in condition:
-        have = (view.get("facts") or {}).get(condition["fact"])
+        facts = view.get("facts") or {}
+        path = condition["fact"]
+        have = _value(facts, path)
+        if have is None and path.startswith("action.") and isinstance(view.get("action"), dict):
+            have = _value(view["action"], path[len("action."):])
+        if "exists" in condition:
+            return (have is not None) == bool(condition["exists"])
         if "is" in condition:
             return have == condition["is"]
+        if "not_is" in condition:
+            return have != condition["not_is"]
         if "in" in condition:
             return have in condition["in"]
+        if "not_in" in condition:
+            return have not in condition["not_in"]
         if "has" in condition:
             return isinstance(have, (list, tuple, set)) and condition["has"] in have
+        if "contains" in condition:
+            needle = condition["contains"]
+            if isinstance(have, str):
+                return str(needle).lower() in have.lower()
+            if isinstance(have, (list, tuple, set)):
+                return needle in have
+            return False
+        if "matches" in condition:
+            pat = str(condition["matches"])
+            if isinstance(have, (list, tuple, set)):
+                return any(fnmatch.fnmatch(str(item), pat) for item in have)
+            return have is not None and fnmatch.fnmatch(str(have), pat)
         if have is None:
             return False
         if "below" in condition:
             return have < condition["below"]
-        return have > condition["above"]
+        if "lte" in condition:
+            return have <= condition["lte"]
+        if "above" in condition:
+            return have > condition["above"]
+        if "gte" in condition:
+            return have >= condition["gte"]
     return False
 
 
-def is_situation(condition) -> bool:
-    """Whether the condition is a situation the agent is in for a while (facts only), which
-    narrower nodes can hang under, as opposed to an event that happens once."""
+def is_situation(condition: dict) -> bool:
+    """Whether `condition` is a state/situation predicate (not an ephemeral event/outcome)."""
+    if "always" in condition:
+        return True
     if "all" in condition or "any" in condition:
-        return all(is_situation(part) for part in condition.get("all") or condition.get("any"))
+        return all(is_situation(part) for part in (condition.get("all") or condition.get("any") or ()))
     if "not" in condition:
         return is_situation(condition["not"])
-    return "fact" in condition
+    return "fact" in condition or "action" in condition
+
+
+def is_event_driven(condition: dict) -> bool:
+    """True when `condition` mentions an ephemeral `event` or `outcome`."""
+    if "all" in condition or "any" in condition:
+        return any(is_event_driven(part) for part in (condition.get("all") or condition.get("any") or ()))
+    if "not" in condition:
+        return is_event_driven(condition["not"])
+    return "event" in condition or "outcome" in condition
 
 
 def _contains_unconstrained_wildcard(condition: dict) -> bool:
@@ -484,16 +519,12 @@ def _contains_unconstrained_wildcard(condition: dict) -> bool:
         if condition["event"] != "*":
             return False
         match = condition.get("match") or {}
-        # A bare wildcard or scope-only wildcard without a concrete place or payload discriminator
-        # would shadow `named` or hijack the core `unhandled_world` fallback.
         concrete_match = {k: v for k, v in match.items() if k != "scope"}
         return not condition.get("place") and not concrete_match
     return False
 
 
 def _shadows_named(condition: dict) -> bool:
-    """Whether a wildcard event condition in `learned_reactive` could swallow `addressed=True`
-    events before reaching the core `named` node."""
     if "all" in condition:
         return all(_shadows_named(p) for p in condition["all"])
     if "any" in condition:
@@ -519,465 +550,1623 @@ def _matches_protected_event(condition: dict) -> bool:
     return False
 
 
-class Tree:
-    """One identity's tree of reactions (see the module)."""
+def _infer_kind(node: dict, has_children: bool = False) -> str:
+    k = str(node.get("kind") or "").strip().lower()
+    if k in NODE_KINDS:
+        return k
+    if node.get("do") is None or has_children:
+        return "selector"
+    return "leaf"
 
-    def __init__(self, identity):
+
+def _sort_key(node: dict) -> tuple[float, str]:
+    return (float(node.get("order") if node.get("order") is not None else 100.0), str(node.get("name") or ""))
+
+
+def _ancestors_in_map(nodes: dict[str, dict[str, Any]], name: str) -> list[str]:
+    """Return path from root to `name`, raising ValueError on cycle or missing ancestor."""
+    parts: list[str] = []
+    seen: set[str] = set()
+    cur_name: str | None = name
+    while cur_name is not None:
+        if cur_name in seen:
+            raise ValueError(f"cycle detected in behavior tree involving {cur_name!r}")
+        node = nodes.get(cur_name)
+        if node is None:
+            raise ValueError(f"missing parent node {cur_name!r} referenced by {name!r}")
+        seen.add(cur_name)
+        parts.append(cur_name)
+        cur_name = node.get("parent")
+    parts.reverse()
+    return parts
+
+
+def validate_tree_invariants(
+    nodes: dict[str, dict[str, Any]],
+    *,
+    authority: str = "git",
+) -> None:
+    """Formal Invariant Gate verified before every commit, checkout, merge, rebase, cherry-pick,
+    revert, reset, or pull (Theorems 1, 3, 4, 5).
+
+    `authority`:
+      - `"git"`: strict external/load-time gate (all T_min hard nodes must be intact and enabled;
+                 soft nodes may not violate hard prefix dominance or shadow `named`/`PROTECTED_EVENTS`).
+      - `"own"`: same strict safety gate for agent self-evolution.
+      - `"owner"`: owner-initiated edits (owner may disable non-root nodes or add custom owner rules,
+                   but still cannot delete/corrupt hard kernel nodes or break single-root well-formedness).
+    """
+    if not isinstance(nodes, dict) or "root" not in nodes:
+        raise ValueError("behavior tree must contain a single 'root' node")
+    root = nodes["root"]
+    if root.get("parent") is not None:
+        raise ValueError("'root' must have parent=None")
+    if root.get("kind") != "parallel":
+        raise ValueError("'root' must be a parallel composite node")
+    if not root.get("enabled", True):
+        raise ValueError("'root' cannot be disabled")
+    if root.get("invariant") != "hard":
+        raise ValueError("'root' must remain invariant='hard'")
+
+    # 1. Single-root acyclicity & per-node schema validity
+    children_map: dict[str | None, list[dict[str, Any]]] = {}
+    for name, node in nodes.items():
+        if not isinstance(name, str) or not name.strip() or len(name) > 80:
+            raise ValueError(f"invalid node name {name!r}")
+        if node.get("invariant") not in INVARIANTS:
+            raise ValueError(f"node {name!r} has invalid invariant {node.get('invariant')!r}")
+        kind = node.get("kind")
+        if kind not in NODE_KINDS:
+            raise ValueError(f"node {name!r} has invalid kind {kind!r}")
+        if kind == "parallel" and node.get("policy", "collect") not in PARALLEL_POLICIES:
+            raise ValueError(f"parallel node {name!r} has invalid policy {node.get('policy')!r}")
+        check_condition(node.get("when"))
+        check_answer(node.get("do"))
+        if node.get("decorator") is not None:
+            check_decorator(node.get("decorator"))
+        parent = node.get("parent")
+        if name != "root" and parent is None:
+            raise ValueError(f"non-root node {name!r} cannot have parent=None (single-root invariant)")
+        path = _ancestors_in_map(nodes, name)
+        if path[0] != "root":
+            raise ValueError(f"node {name!r} is disconnected from 'root'")
+        children_map.setdefault(parent, []).append(node)
+
+    # 2. Required T_min hard kernel intact (Anti-Lobotomy)
+    for hard_name, expected in T_MIN_HARD_NODES.items():
+        actual = nodes.get(hard_name)
+        if actual is None:
+            raise ValueError(f"required hard kernel node {hard_name!r} is missing")
+        if actual.get("invariant") != "hard":
+            raise ValueError(f"hard kernel node {hard_name!r} cannot be downgraded to soft")
+        if actual.get("kind") != expected["kind"]:
+            raise ValueError(f"hard kernel node {hard_name!r} kind was altered")
+        if actual.get("when") != expected["when"] or actual.get("do") != expected["do"]:
+            raise ValueError(f"hard kernel node {hard_name!r} condition or action was altered")
+        if authority in ("git", "own") and not actual.get("enabled", True):
+            raise ValueError(f"hard kernel node {hard_name!r} cannot be disabled under {authority!r} gate")
+
+    # 3. Hard Prefix Dominance under `dispatch` and soft-node safety checks (Theorem 1 & 4)
+    if authority in ("git", "own"):
+        dispatch_kids = sorted(children_map.get("dispatch", ()), key=_sort_key)
+        hard_prefix_orders = [
+            float(n.get("order") or 0.0)
+            for n in dispatch_kids
+            if n["name"] in ("owner_message", "owner_calendar_due") and n.get("invariant") == "hard"
+        ]
+        hard_floor = max(hard_prefix_orders) if hard_prefix_orders else 100.0
+        named_node = nodes.get("named")
+        named_order = float(named_node.get("order") or 500.0) if named_node else 500.0
+
+        for name, node in nodes.items():
+            if node.get("invariant") == "hard":
+                continue
+            # Owner-authored soft nodes are allowed unless checked under git/own? Under git,
+            # external/remote trees cannot smuggle protected-event hijacks or prefix overrides either.
+            path = _ancestors_in_map(nodes, name)
+            is_owner_authored = (node.get("origin") or {}).get("by") == "owner"
+            if "safety" in path and not is_owner_authored:
+                raise ValueError(f"soft node {name!r} cannot attach inside hard 'safety' subtree")
+            if node.get("parent") == "dispatch" and not is_owner_authored:
+                if float(node.get("order") or 0.0) <= hard_floor:
+                    raise ValueError(
+                        f"soft node {name!r} (order={node.get('order')}) cannot precede hard owner prefix (order<={hard_floor})"
+                    )
+            if not is_owner_authored:
+                when = node["when"]
+                if _matches_protected_event(when):
+                    raise ValueError(f"soft node {name!r} cannot intercept protected core events")
+                if name != "unhandled_world" and _contains_unconstrained_wildcard(when):
+                    raise ValueError(f"soft node {name!r} cannot use unconstrained wildcard event '*'")
+                # Check shadowing of `named` for any soft node ordered before `named` under `dispatch`
+                if "dispatch" in path and len(path) >= 3:
+                    top_in_dispatch = nodes[path[2]]
+                    if top_in_dispatch["name"] != "named" and float(top_in_dispatch.get("order") or 0.0) < named_order:
+                        if _shadows_named(when):
+                            raise ValueError(f"soft node {name!r} before 'named' cannot shadow 'named' with wildcard '*'")
+
+
+@dataclass
+class TickResult:
+    """Outcome of one canonical Behavior Tree tick over a Blackboard."""
+
+    status: str = FAILURE
+    taken: list[dict[str, Any]] = field(default_factory=list)
+    contexts: list[dict[str, Any]] = field(default_factory=list)
+    halted: list[str] = field(default_factory=list)
+    lit_paths: list[list[str]] = field(default_factory=list)
+
+    @property
+    def primary(self) -> dict[str, Any] | None:
+        return self.taken[0] if self.taken else None
+
+
+class Tree:
+    """One identity's single-root Standard Behavior Tree backed by a real native Git repo
+    (`<identity>/tree/.git/`) with externalized runtime telemetry (`<identity>/tree-stats.json`)."""
+
+    def __init__(self, identity, *, initial_branch: str = "main"):
         self.identity = identity
-        self.path = identity.directory / "reactions.json"
+        self.repo_dir: Path = identity.directory / "tree"
+        self.stats_path: Path = identity.directory / "tree-stats.json"
+        self.legacy_path: Path = identity.directory / "reactions.json"
+        self.path: Path = self.repo_dir / "manifest.json"
         self._lock = threading.RLock()
-        saved = read(self.path, None)
-        if saved is None:
-            saved = {"format": FORMAT, "extension_slots": list(EXTENSION_SLOTS), "nodes": _default_nodes()}
-            self._save(saved)
-        elif int(saved.get("format") or 1) < FORMAT:
-            saved = self._migrate(saved)
-            self._save(saved)
-        self.data = saved
-        self.lit = []
+        self._running: set[str] = set()
+        self._cooldowns: dict[tuple[str, str], float] = {}
+        self.lit: list[str] = []
+        self.git = TreeGitRepo(self.repo_dir)
+
+        fresh = not (self.repo_dir / "manifest.json").exists()
+        if fresh:
+            init_tree_repo(self.repo_dir, initial_branch=initial_branch)
+        self._stats: dict[str, dict[str, Any]] = self._load_stats()
+        self._reload_from_disk()
+        if fresh and self.legacy_path.exists():
+            legacy = read(self.legacy_path, None)
+            if isinstance(legacy, dict) and legacy.get("nodes"):
+                self._migrate_legacy(legacy)
+
+    # ── Storage & Native Git Reloading ──
+
+    def _load_stats(self) -> dict[str, dict[str, Any]]:
+        raw = read(self.stats_path, None)
+        if isinstance(raw, dict) and isinstance(raw.get("nodes"), dict):
+            return deepcopy(raw["nodes"])
+        return {}
+
+    def _save_stats(self) -> None:
+        atomic_write(
+            self.stats_path,
+            json.dumps({"format": FORMAT, "nodes": self._stats}, ensure_ascii=False, indent=2) + "\n",
+        )
+
+    def _node_stats(self, name: str) -> dict[str, Any]:
+        st = self._stats.get(name)
+        if st is None:
+            st = {"uses": 0, "done": 0, "failed": 0, "last": None}
+            self._stats[name] = st
+        return st
+
+    def _merge_runtime_view(self, raw_node: dict[str, Any]) -> dict[str, Any]:
+        """Return an in-memory node dict combining pure declarative Git fields with externalized stats."""
+        row = deepcopy(raw_node)
+        st = self._stats.get(row["name"], {})
+        row["under"] = row.get("parent")  # ergonomic alias for callers
+        row["core"] = row.get("invariant") == "hard"
+        row["editable"] = row.get("invariant") != "hard"
+        row["uses"] = int(st.get("uses") or 0)
+        row["done"] = int(st.get("done") or 0)
+        row["failed"] = int(st.get("failed") or 0)
+        if st.get("last") is not None:
+            row["last"] = st.get("last")
+        if st.get("evidence"):
+            row["evidence"] = st["evidence"]
+        elif row["name"] in SEED_NODE_NAMES:
+            row["evidence"] = "builtin"
+        elif (row.get("origin") or {}).get("by") == "owner":
+            row["evidence"] = "owner"
+        else:
+            row["evidence"] = "proposed"
+        return row
+
+    def _reload_from_disk(self) -> None:
+        manifest, raw_nodes = load_nodes_from_dir(self.repo_dir)
+        self._manifest = manifest
+        merged = [self._merge_runtime_view(n) for n in raw_nodes.values()]
+        self.data = {
+            "format": FORMAT,
+            "root": manifest.get("root", "root"),
+            "branch": self.git.current_branch(),
+            "head": self.git.head_sha(),
+            "nodes": merged,
+        }
         self._build()
 
-    def _migrate(self, old: dict) -> dict:
-        """Upgrade a format-1 or format-2 tree to format-3 (21-node zero-cron T_0), keeping
-        owner/learned nodes and carrying over enabled/disabled states and counters of surviving
-        builtins while dropping retired wall-clock cron builtins."""
-        defaults = _default_nodes()
-        by_name = {n["name"]: n for n in defaults}
-        custom = []
+    def _validate_loaded_nodes(self, nodes: dict[str, dict[str, Any]]) -> None:
+        validate_tree_invariants(nodes, authority="git")
+
+    def _commit_nodes(self, message: str, *, author: str = "agent", changed: list[dict[str, Any]] | None = None, removed: list[str] | None = None) -> str:
+        """Write only touched node files and create one atomic native Git commit."""
+        if changed:
+            for node in changed:
+                write_node_file(self.repo_dir, node)
+        if removed:
+            for name in removed:
+                remove_node_file(self.repo_dir, name)
+        sha = self.git.commit_all(message, author=author)
+        self.data["branch"] = self.git.current_branch()
+        self.data["head"] = sha
+        return sha
+
+    def _migrate_legacy(self, old: dict[str, Any]) -> None:
+        """Migrate Format 1..7 `reactions.json` into the Format 8 Git repository without losing
+        any custom/owner/learned node or builtin enabled/telemetry state."""
+        _, disk_nodes = load_nodes_from_dir(self.repo_dir)
+        changed: list[dict[str, Any]] = []
+        custom_raw: list[dict[str, Any]] = []
+
         for node in old.get("nodes") or ():
             if not isinstance(node, dict) or not node.get("name"):
                 continue
+            name = str(node["name"])
             if node.get("source") == "builtin":
-                mapped = _LEGACY_BUILTIN_MAP.get(node["name"], node["name"])
-                if mapped and mapped in by_name:
-                    by_name[mapped]["enabled"] = bool(node.get("enabled", True))
-                    by_name[mapped]["uses"] = int(node.get("uses") or 0)
-                    by_name[mapped]["done"] = int(node.get("done") or 0)
-                    by_name[mapped]["failed"] = int(node.get("failed") or 0)
+                if name in _LEGACY_DROPPED_SLOTS:
+                    continue
+                mapped = _LEGACY_BUILTIN_MAP.get(name, name)
+                if mapped in disk_nodes:
+                    # Preserve enabled flag and runtime telemetry
+                    disk_nodes[mapped]["enabled"] = bool(node.get("enabled", True))
+                    changed.append(disk_nodes[mapped])
+                    st = self._node_stats(mapped)
+                    st["uses"] = int(node.get("uses") or 0)
+                    st["done"] = int(node.get("done") or 0)
+                    st["failed"] = int(node.get("failed") or 0)
+                    if node.get("last") is not None:
+                        st["last"] = node.get("last")
                 continue
-            row = dict(node)
-            row.setdefault("failed", 0)
-            row.setdefault("core", False)
-            if row["name"] in by_name:
+            if name in disk_nodes or name in _LEGACY_DROPPED_SLOTS:
                 continue
-            custom.append(row)
-        return {"format": FORMAT, "extension_slots": list(EXTENSION_SLOTS), "nodes": defaults + custom}
+            custom_raw.append(dict(node))
 
-    def _save(self, data=None) -> None:
-        atomic_write(self.path, json.dumps(data or self.data, ensure_ascii=False, indent=2) + "\n")
+        # Place custom nodes in topological order, remapping retired Format 1..7 slot parents
+        placed: set[str] = set(disk_nodes)
+        remaining = list(custom_raw)
+        next_ctx_order = 260.0
+        next_dispatch_order = 350.0
+        next_awake_order = 350.0
+        next_tail_order = 800.0
+
+        for _ in range(len(remaining) + 1):
+            if not remaining:
+                break
+            next_round: list[dict[str, Any]] = []
+            progressed = False
+            for row in remaining:
+                old_under = row.get("under")
+                do = row.get("do")
+                is_inject = isinstance(do, dict) and "inject" in do
+                if old_under in ("context_assembly", "ctx_private", "ctx_learned") or (is_inject and old_under in (None, "learned_reactive", "learned_proactive")):
+                    parent = "root"
+                    order = next_ctx_order
+                    next_ctx_order += 10.0
+                elif old_under == "learned_reactive":
+                    parent = "dispatch"
+                    order = next_dispatch_order
+                    next_dispatch_order += 10.0
+                elif old_under in ("learned_proactive", "proactive_act", "proactive_wakes"):
+                    parent = "awake_own"
+                    order = next_awake_order
+                    next_awake_order += 10.0
+                elif old_under is None:
+                    parent = "dispatch"
+                    order = next_tail_order
+                    next_tail_order += 10.0
+                elif old_under in placed:
+                    parent = str(old_under)
+                    sib_orders = [float(n.get("order") or 100.0) for n in disk_nodes.values() if n.get("parent") == parent]
+                    order = (max(sib_orders) + 10.0) if sib_orders else 100.0
+                else:
+                    next_round.append(row)
+                    continue
+
+                origin = dict(row.get("origin") or {})
+                if row.get("source") == "owner" and "by" not in origin:
+                    origin["by"] = "owner"
+                try:
+                    migrated = _canonical_node_payload({
+                        "name": row["name"],
+                        "parent": parent,
+                        "order": order,
+                        "kind": _infer_kind(row),
+                        "policy": row.get("policy"),
+                        "invariant": "soft",
+                        "enabled": bool(row.get("enabled", True)),
+                        "about": str(row.get("about") or row["name"]),
+                        "when": check_condition(row.get("when") or {"always": True}),
+                        "do": check_answer(row.get("do")),
+                        "decorator": check_decorator(row.get("decorator")) if row.get("decorator") else None,
+                        "origin": origin or None,
+                    })
+                except ValueError:
+                    continue
+                disk_nodes[migrated["name"]] = migrated
+                changed.append(migrated)
+                placed.add(migrated["name"])
+                st = self._node_stats(migrated["name"])
+                st["uses"] = int(row.get("uses") or 0)
+                st["done"] = int(row.get("done") or 0)
+                st["failed"] = int(row.get("failed") or 0)
+                if row.get("last") is not None:
+                    st["last"] = row.get("last")
+                if row.get("evidence"):
+                    st["evidence"] = str(row["evidence"])
+                progressed = True
+            remaining = next_round
+            if not progressed:
+                break
+
+        if changed:
+            self._save_stats()
+            self._commit_nodes("migrate legacy reactions.json to Format 8", author="system", changed=changed)
+            self._reload_from_disk()
+        elif self._stats:
+            self._save_stats()
+            self._reload_from_disk()
+
+    # ── In-Memory Index & Structural Helpers ──
 
     def _build(self) -> None:
-        """The nodes as a behaviour tree the core judges."""
+        """Rebuild fast parent->ordered-children index and core Reflexes path lookup."""
+        by_name: dict[str, dict[str, Any]] = {}
+        children: dict[str | None, list[dict[str, Any]]] = {}
+        for node in self.data["nodes"]:
+            node["under"] = node.get("parent")
+            by_name[node["name"]] = node
+            children.setdefault(node.get("parent"), []).append(node)
+        for plist in children.values():
+            plist.sort(key=_sort_key)
+        self._by_name = by_name
+        self._children = children
+
+        ordered = self._in_order()
+        self.data["nodes"] = ordered
         reflexes = Reflexes(1.0)
-        for node in self._in_order():
+        for node in ordered:
             condition = node["when"]
             answer = node.get("do")
-            reflexes.set(node["name"], lambda view, c=condition: holds(c, view),
-                         (lambda a=answer: a) if answer else None, under=node.get("under"))
+            reflexes.set(
+                node["name"],
+                lambda view, c=condition: holds(c, view),
+                (lambda a=answer: a) if answer else None,
+                under=node.get("parent"),
+            )
             if not node.get("enabled", True):
                 reflexes.nodes[node["name"]].stopped = True
         self.reflexes = reflexes
 
-    def _in_order(self) -> list:
-        """The nodes, each after the node it hangs under, in their order at each place."""
-        nodes = self.data["nodes"]
-        placed, out = set(), []
-        while len(out) < len(nodes):
-            progressed = False
-            for node in nodes:
-                if node["name"] not in placed and (node.get("under") is None or node["under"] in placed):
-                    out.append(node)
-                    placed.add(node["name"])
-                    progressed = True
-            if not progressed:
-                break  # a node whose parent is gone is not judged
+    def _in_order(self) -> list[dict[str, Any]]:
+        """Deterministic pre-order traversal from `root` respecting fractional `(order, name)`."""
+        out: list[dict[str, Any]] = []
+        seen: set[str] = set()
+
+        def walk(parent: str | None) -> None:
+            for node in self._children.get(parent, ()):
+                if node["name"] in seen:
+                    continue
+                seen.add(node["name"])
+                out.append(node)
+                walk(node["name"])
+
+        walk(None)
+        for node in self.data["nodes"]:
+            if node["name"] not in seen:
+                seen.add(node["name"])
+                out.append(node)
         return out
 
-    def node(self, name) -> dict | None:
-        return next((node for node in self.data["nodes"] if node["name"] == name), None)
+    def path_of(self, name: str) -> list[str]:
+        parts: list[str] = []
+        seen: set[str] = set()
+        cur = self._by_name.get(name)
+        while cur is not None and cur["name"] not in seen:
+            seen.add(cur["name"])
+            parts.append(cur["name"])
+            parent = cur.get("parent")
+            cur = self._by_name.get(parent) if parent is not None else None
+        parts.reverse()
+        return parts
 
-    def judge(self, view) -> dict | None:
-        """The node that takes over on `view` and its answer ({node, answer, path}), or None."""
+    def subtree_names(self, root_name: str) -> set[str]:
+        out = {root_name}
+        stack = [root_name]
+        while stack:
+            cur = stack.pop()
+            for ch in self._children.get(cur, ()):
+                if ch["name"] not in out:
+                    out.add(ch["name"])
+                    stack.append(ch["name"])
+        return out
+
+    def node(self, name: str) -> dict[str, Any] | None:
+        return self._by_name.get(name) if hasattr(self, "_by_name") else next(
+            (n for n in self.data["nodes"] if n["name"] == name), None
+        )
+
+    def _raw_nodes_map(self) -> dict[str, dict[str, Any]]:
+        return {n["name"]: _canonical_node_payload(n) for n in self.data["nodes"]}
+
+    def _halt_subtree(self, name: str, halted: list[str], on_halt: Callable[[str], None] | None = None) -> None:
+        for member in self.subtree_names(name):
+            if member in self._running:
+                self._running.discard(member)
+                halted.append(member)
+                if on_halt is not None:
+                    on_halt(member)
+
+    def mark_running(self, name: str, running: bool = True) -> None:
+        """Mark an action leaf as currently RUNNING (or completed/halted)."""
         with self._lock:
-            # A situation's own answer comes when the situation comes (judge_situations), not
-            # with every event while it lasts; events are answered by event/outcome nodes.
-            found = self.reflexes.select(view, accept=lambda n: not is_situation(self.node(n.name)["when"]))
-            if found is None:
-                return None
-            return self._took(found)
+            if running:
+                self._running.add(name)
+            else:
+                self._running.discard(name)
 
-    def judge_situations(self, view, held: set) -> list[dict]:
-        """With no event: all situation leaves whose condition just transitioned False -> True
-        (rising-edge latching in tree priority order), updating `held` with currently active leaves."""
+    def _cooldown_scope(self, view: dict) -> str:
+        ev = view.get("event")
+        if isinstance(ev, dict):
+            return f"{ev.get('place') or ''}:{ev.get('kind') or ''}"
+        act = view.get("action")
+        if isinstance(act, dict):
+            return f"{act.get('place') or ''}:{act.get('name') or act.get('verb') or ''}"
+        return str((view.get("facts") or {}).get("chat") or "global")
+
+    def clear_cooldown(self, node_name: str, scope_key: str | None = None) -> None:
+        """Clear runtime cooldown state for `node_name` (optionally scoped to one key)."""
+        with self._lock:
+            if scope_key is None:
+                for k in [k for k in self._cooldowns if k[0] == node_name]:
+                    self._cooldowns.pop(k, None)
+            else:
+                self._cooldowns.pop((node_name, scope_key), None)
+
+    # ── Canonical Standard Behavior Tree Evaluator (Single-Root, Zero Dialects) ──
+
+    def _eval_node(
+        self,
+        node: dict[str, Any],
+        view: dict,
+        *,
+        executor: Callable[[dict, dict], str] | None = None,
+        on_halt: Callable[[str], None] | None = None,
+        accept: Callable[[dict], bool] | None = None,
+        record_use: bool = True,
+        taken_out: list[dict[str, Any]],
+        contexts_out: list[dict[str, Any]],
+        halted_out: list[str],
+        lit_out: list[list[str]],
+        call_stack: set[str],
+    ) -> str:
+        name = node["name"]
+        if not node.get("enabled", True):
+            self._halt_subtree(name, halted_out, on_halt)
+            return FAILURE
+
+        dec = node.get("decorator") if isinstance(node.get("decorator"), dict) else {}
+        now = float(view.get("now") if view.get("now") is not None else time.time())
+        scope_key = self._cooldown_scope(view)
+
+        # Cooldown decorator gate
+        if dec.get("cooldown"):
+            last_at = self._cooldowns.get((name, scope_key))
+            if last_at is not None and (now - last_at) < float(dec["cooldown"]):
+                return FAILURE
+
+        # Guard (`when`) condition evaluation
+        if not holds(node["when"], view):
+            self._halt_subtree(name, halted_out, on_halt)
+            status = FAILURE
+            if dec.get("inverter") or dec.get("force_success"):
+                return SUCCESS
+            return status
+
+        # Subtree decorator delegation
+        if dec.get("subtree"):
+            target_name = str(dec["subtree"])
+            target = self._by_name.get(target_name)
+            if target is None or target_name in call_stack:
+                return FAILURE
+            call_stack.add(target_name)
+            try:
+                status = self._eval_node(
+                    target, view, executor=executor, on_halt=on_halt, accept=accept,
+                    record_use=record_use, taken_out=taken_out, contexts_out=contexts_out,
+                    halted_out=halted_out, lit_out=lit_out, call_stack=call_stack,
+                )
+            finally:
+                call_stack.discard(target_name)
+            return self._apply_post_decorators(name, status, dec, now, scope_key)
+
+        kids = self._children.get(name, ())
+        kind = _infer_kind(node, has_children=bool(kids))
+        max_attempts = int(dec.get("retry") or 1)
+        status = FAILURE
+
+        for _attempt in range(max_attempts):
+            if kind == "parallel" and kids:
+                policy = str(node.get("policy") or "collect").lower()
+                child_statuses: list[str] = []
+                for ch in kids:
+                    st = self._eval_node(
+                        ch, view, executor=executor, on_halt=on_halt, accept=accept,
+                        record_use=record_use, taken_out=taken_out, contexts_out=contexts_out,
+                        halted_out=halted_out, lit_out=lit_out, call_stack=call_stack,
+                    )
+                    child_statuses.append(st)
+                if policy == "all":
+                    if FAILURE in child_statuses:
+                        status = FAILURE
+                    elif RUNNING in child_statuses:
+                        status = RUNNING
+                    else:
+                        status = SUCCESS
+                elif policy == "any":
+                    if SUCCESS in child_statuses:
+                        status = SUCCESS
+                    elif RUNNING in child_statuses:
+                        status = RUNNING
+                    else:
+                        status = FAILURE
+                else:  # "collect": non-short-circuiting simultaneous evaluation
+                    if RUNNING in child_statuses:
+                        status = RUNNING
+                    elif SUCCESS in child_statuses:
+                        status = SUCCESS
+                    else:
+                        status = FAILURE
+            elif kind == "sequence" and kids:
+                status = SUCCESS
+                for idx, ch in enumerate(kids):
+                    st = self._eval_node(
+                        ch, view, executor=executor, on_halt=on_halt, accept=accept,
+                        record_use=record_use, taken_out=taken_out, contexts_out=contexts_out,
+                        halted_out=halted_out, lit_out=lit_out, call_stack=call_stack,
+                    )
+                    if st != SUCCESS:
+                        for rest in kids[idx + 1:]:
+                            self._halt_subtree(rest["name"], halted_out, on_halt)
+                        status = st
+                        break
+            elif kind == "selector" and kids:
+                status = FAILURE
+                for idx, ch in enumerate(kids):
+                    st = self._eval_node(
+                        ch, view, executor=executor, on_halt=on_halt, accept=accept,
+                        record_use=record_use, taken_out=taken_out, contexts_out=contexts_out,
+                        halted_out=halted_out, lit_out=lit_out, call_stack=call_stack,
+                    )
+                    if st in (SUCCESS, RUNNING):
+                        for rest in kids[idx + 1:]:
+                            self._halt_subtree(rest["name"], halted_out, on_halt)
+                        status = st
+                        break
+                if status == FAILURE and node.get("do") is not None:
+                    status = self._exec_leaf(
+                        node, view, executor=executor, accept=accept, record_use=record_use,
+                        taken_out=taken_out, contexts_out=contexts_out, lit_out=lit_out,
+                    )
+            else:
+                if node.get("do") is None:
+                    # Pure condition leaf inside a Sequence succeeds; an empty composite fails cleanly.
+                    parent_node = self._by_name.get(node.get("parent")) if node.get("parent") else None
+                    parent_kind = _infer_kind(parent_node, True) if parent_node else "selector"
+                    status = SUCCESS if (parent_kind == "sequence" and kind == "leaf") else FAILURE
+                else:
+                    status = self._exec_leaf(
+                        node, view, executor=executor, accept=accept, record_use=record_use,
+                        taken_out=taken_out, contexts_out=contexts_out, lit_out=lit_out,
+                    )
+
+            if status != FAILURE:
+                break
+
+        return self._apply_post_decorators(name, status, dec, now, scope_key)
+
+    def _apply_post_decorators(self, name: str, status: str, dec: dict, now: float, scope_key: str) -> str:
+        if status in (SUCCESS, RUNNING) and dec.get("cooldown"):
+            self._cooldowns[(name, scope_key)] = now
+        if dec.get("inverter"):
+            if status == SUCCESS:
+                status = FAILURE
+            elif status == FAILURE:
+                status = SUCCESS
+        if dec.get("force_success") and status == FAILURE:
+            status = SUCCESS
+        return status
+
+    def _exec_leaf(
+        self,
+        node: dict[str, Any],
+        view: dict,
+        *,
+        executor: Callable[[dict, dict], str] | None,
+        accept: Callable[[dict], bool] | None,
+        record_use: bool,
+        taken_out: list[dict[str, Any]],
+        contexts_out: list[dict[str, Any]],
+        lit_out: list[list[str]],
+    ) -> str:
+        if accept is not None and not accept(node):
+            return FAILURE
+        answer = node.get("do")
+        if answer is None:
+            return FAILURE
+        path = self.path_of(node["name"])
+        now = float(view.get("now") if view.get("now") is not None else time.time())
+        if "inject" in answer:
+            inj = deepcopy(answer["inject"])
+            contexts_out.append({
+                "node": node["name"],
+                "path": path,
+                "about": node.get("about"),
+                **inj,
+            })
+            lit_out.append(path)
+            if record_use:
+                st = self._node_stats(node["name"])
+                st["uses"] = int(st.get("uses") or 0) + 1
+                st["last"] = now
+                node["uses"] = st["uses"]
+                node["last"] = now
+            return SUCCESS
+
+        status = executor(node, view) if executor is not None else SUCCESS
+        if status not in STATUSES:
+            status = SUCCESS if status else FAILURE
+        if status == RUNNING:
+            self._running.add(node["name"])
+        else:
+            self._running.discard(node["name"])
+        if status in (SUCCESS, RUNNING):
+            if record_use:
+                st = self._node_stats(node["name"])
+                st["uses"] = int(st.get("uses") or 0) + 1
+                st["last"] = now
+                node["uses"] = st["uses"]
+                node["last"] = now
+                self.lit = list(path)
+            taken_out.append({
+                "node": node["name"],
+                "answer": deepcopy(answer),
+                "path": path,
+                "about": node.get("about"),
+                "rank": self._rank(node["name"]),
+                "status": status,
+            })
+            lit_out.append(path)
+        return status
+
+    def tick(
+        self,
+        view: dict,
+        *,
+        root_name: str | None = None,
+        executor: Callable[[dict, dict], str] | None = None,
+        on_halt: Callable[[str], None] | None = None,
+        accept: Callable[[dict], bool] | None = None,
+        record_use: bool = True,
+    ) -> TickResult:
+        """One universal canonical Standard Behavior Tree tick from `root` (or `root_name`).
+
+        Zero custom traversal dialects: `root` (`Parallel[collect]`) runs `safety`, context
+        `inject` subtrees, and `dispatch` (`Selector`) under pure textbook BT semantics.
+        Telemetry writes go strictly to `tree-stats.json`, keeping `<identity>/tree` Git clean.
+        """
+        with self._lock:
+            res = TickResult()
+            target_name = root_name or self._manifest.get("root", "root")
+            root = self._by_name.get(target_name)
+            if root is None:
+                return res
+            res.status = self._eval_node(
+                root,
+                view,
+                executor=executor,
+                on_halt=on_halt,
+                accept=accept,
+                record_use=record_use,
+                taken_out=res.taken,
+                contexts_out=res.contexts,
+                halted_out=res.halted,
+                lit_out=res.lit_paths,
+                call_stack=set(),
+            )
+            if record_use and (res.taken or res.contexts):
+                self._save_stats()
+            return res
+
+    def assemble_context(self, view: dict) -> dict[str, Any]:
+        """Run one zero-LLM canonical tick from `root` collecting all active `inject` leaves
+        (across Parallel, Selector, and Sequence subtrees) into deduplicated working context."""
+        res = self.tick(
+            view,
+            accept=lambda n: isinstance(n.get("do"), dict) and "inject" in n["do"],
+            record_use=False,
+        )
+        providers: list[str] = []
+        texts: list[str] = []
+        memories: list[str] = []
+        skills: list[str] = []
+        matched_nodes: list[str] = []
+        seen_prov: set[str] = set()
+        seen_text: set[str] = set()
+        seen_mem: set[str] = set()
+        seen_skill: set[str] = set()
+        for item in res.contexts:
+            matched_nodes.append(item["node"])
+            for p in item.get("providers") or ():
+                if p not in seen_prov:
+                    seen_prov.add(p)
+                    providers.append(p)
+            t = str(item.get("text") or "").strip()
+            if t and t not in seen_text:
+                seen_text.add(t)
+                texts.append(t)
+            for m in item.get("memory") or ():
+                if m not in seen_mem:
+                    seen_mem.add(m)
+                    memories.append(m)
+            for s in item.get("skills") or ():
+                if s not in seen_skill:
+                    seen_skill.add(s)
+                    skills.append(s)
+        return {
+            "providers": providers,
+            "texts": texts,
+            "memory": memories,
+            "skills": skills,
+            "nodes": matched_nodes,
+            "items": res.contexts,
+        }
+
+    def judge(self, view: dict) -> dict[str, Any] | None:
+        """Select the highest-priority event/outcome-driven control leaf via canonical `tick(root)`.
+        Pure-fact situation leaves (such as `dreaming` or `quiet_review`) never steal unrelated events."""
+        no_event = {**view, "event": None}
+        res = self.tick(
+            view,
+            accept=lambda n: (
+                not (isinstance(n.get("do"), dict) and "inject" in n["do"])
+                and not is_situation(n["when"])
+                and not holds(n["when"], no_event)
+            ),
+        )
+        return res.primary
+
+    def judge_situations(self, view: dict, held: set) -> list[dict[str, Any]]:
+        """Rising-edge evaluation of state/situation control leaves from `root` in tree order."""
         with self._lock:
             sit_view = {**view, "event": None}
-            active: list = []
+            now = float(sit_view.get("now") if sit_view.get("now") is not None else time.time())
+            scope_key = self._cooldown_scope(sit_view)
+            active: list[dict[str, Any]] = []
 
-            def walk(parent=None) -> None:
-                for rnode in self.reflexes.children(parent):
-                    if rnode.stopped or rnode.set_aside:
+            def walk(parent: str | None) -> None:
+                for node in self._children.get(parent, ()):
+                    if not node.get("enabled", True):
                         continue
-                    row = self.node(rnode.name)
-                    if row is None or not is_situation(row["when"]):
+                    if not holds(node["when"], sit_view):
                         continue
-                    if not holds(row["when"], sit_view):
-                        continue
-                    walk(rnode.name)
-                    if row.get("do") is not None:
-                        active.append(rnode)
+                    dec = node.get("decorator") if isinstance(node.get("decorator"), dict) else {}
+                    if dec.get("cooldown"):
+                        last_at = self._cooldowns.get((node["name"], scope_key))
+                        if last_at is not None and (now - last_at) < float(dec["cooldown"]):
+                            continue
+                    walk(node["name"])
+                    ans = node.get("do")
+                    if ans is not None and "inject" not in ans:
+                        active.append(node)
 
             walk(None)
-            active_names = {rnode.name for rnode in active}
-            newly = [rnode for rnode in active if rnode.name not in held]
+            active_names = {n["name"] for n in active}
+            newly = [n for n in active if n["name"] not in held]
             held.clear()
             held.update(active_names)
-            return [self._took(rnode) for rnode in newly]
+            out: list[dict[str, Any]] = []
+            for node in newly:
+                dec = node.get("decorator") if isinstance(node.get("decorator"), dict) else {}
+                if dec.get("cooldown"):
+                    self._cooldowns[(node["name"], scope_key)] = now
+                st = self._node_stats(node["name"])
+                st["uses"] = int(st.get("uses") or 0) + 1
+                st["last"] = now
+                node["uses"] = st["uses"]
+                node["last"] = now
+                path = self.path_of(node["name"])
+                self.lit = list(path)
+                out.append({
+                    "node": node["name"],
+                    "answer": deepcopy(node.get("do")),
+                    "path": path,
+                    "about": node.get("about"),
+                    "rank": self._rank(node["name"]),
+                })
+            if out:
+                self._save_stats()
+            return out
 
-    def judge_situation(self, view, held) -> dict | None:
-        """Compatibility wrapper returning the highest-priority newly entered situation leaf, or None."""
+    def judge_situation(self, view: dict, held: set) -> dict[str, Any] | None:
         fired = self.judge_situations(view, held)
         return fired[0] if fired else None
 
-    def _took(self, found) -> dict:
-        with self._lock:
-            answer = found.do() if callable(found.do) else None
-            node = self.node(found.name)
-            node["uses"] = int(node.get("uses") or 0) + 1
-            node["last"] = time.time()
-            self.lit = self.reflexes.path(found.name)
-            self._save()
-            return {"node": found.name, "answer": answer, "path": list(self.lit), "about": node.get("about"),
-                    "rank": self._rank(found.name)}
-
-    def _rank(self, name) -> list:
-        """Where a node stands in the order (smaller first): an earlier node interrupts a later one."""
-        ranks, node = [], self.reflexes.nodes.get(name)
-        while node is not None:
-            siblings = self.reflexes.children(node.under)
-            ranks.insert(0, [n.name for n in siblings].index(node.name))
-            node = self.reflexes.nodes.get(node.under) if node.under is not None else None
+    def _rank(self, name: str) -> list[int]:
+        ranks: list[int] = []
+        cur = self._by_name.get(name)
+        seen: set[str] = set()
+        while cur is not None and cur["name"] not in seen:
+            seen.add(cur["name"])
+            sibs = self._children.get(cur.get("parent"), ())
+            try:
+                ranks.insert(0, [s["name"] for s in sibs].index(cur["name"]))
+            except ValueError:
+                break
+            parent = cur.get("parent")
+            cur = self._by_name.get(parent) if parent is not None else None
         return ranks
 
-    def counted(self, name, done) -> bool:
-        """Record the outcome of a node's answer. Returns True if a failing learned node was
-        automatically demoted/disabled (anti-livelock: >=3 uses and <25% success)."""
+    # ── Externalized Telemetry & Auto-Demotion ──
+
+    def counted(self, name: str, done: bool) -> bool:
+        """Record execution outcome in `tree-stats.json`; auto-demote failing non-seed soft nodes
+        (>=3 uses, <25% success) via an explicit Git commit."""
         demoted = False
         with self._lock:
             node = self.node(name)
             if node is None:
                 return False
+            st = self._node_stats(name)
             if done:
-                node["done"] = int(node.get("done") or 0) + 1
+                st["done"] = int(st.get("done") or 0) + 1
             else:
-                node["failed"] = int(node.get("failed") or 0) + 1
-            if node.get("source") == "learned" and node.get("enabled", True):
-                total = int(node.get("done") or 0) + int(node.get("failed") or 0)
-                if total >= DEMOTE_USES and int(node.get("done") or 0) / total < DEMOTE_RATE:
+                st["failed"] = int(st.get("failed") or 0) + 1
+            node["done"] = st["done"]
+            node["failed"] = st["failed"]
+
+            is_owner = (node.get("origin") or {}).get("by") == "owner"
+            if (
+                node.get("invariant") == "soft"
+                and name not in SEED_NODE_NAMES
+                and not is_owner
+                and node.get("enabled", True)
+            ):
+                total = int(st["done"]) + int(st["failed"])
+                if total >= DEMOTE_USES and int(st["done"]) / total < DEMOTE_RATE:
                     node["enabled"] = False
+                    st["evidence"] = "proposed"
                     node["evidence"] = "proposed"
                     demoted = True
+                    self._commit_nodes(f"auto-demote failing node {name}", author="system", changed=[node])
                     self._build()
-            self._save()
+            self._save_stats()
         return demoted
 
-    def audit(self) -> dict:
-        """Dreaming health audit over learned nodes: promote effective ones (>=5 uses, >=80% done)
-        and demote/disable failing ones (>=3 uses, <25% done)."""
+    def audit(self) -> dict[str, list[str]]:
+        """Consolidation health audit: promote effective nodes in telemetry and auto-demote failing ones."""
         promoted, demoted = [], []
         with self._lock:
-            changed = False
+            demoted_nodes: list[dict[str, Any]] = []
+            stats_changed = False
             for node in self.data["nodes"]:
-                if node.get("source") != "learned":
+                name = node["name"]
+                if node.get("invariant") != "soft" or name in SEED_NODE_NAMES:
                     continue
-                done = int(node.get("done") or 0)
-                failed = int(node.get("failed") or 0)
+                if (node.get("origin") or {}).get("by") == "owner":
+                    continue
+                st = self._node_stats(name)
+                done = int(st.get("done") or 0)
+                failed = int(st.get("failed") or 0)
                 total = done + failed
                 if total >= DEMOTE_USES and done / total < DEMOTE_RATE and node.get("enabled", True):
                     node["enabled"] = False
+                    st["evidence"] = "proposed"
                     node["evidence"] = "proposed"
-                    demoted.append(node["name"])
-                    changed = True
+                    demoted.append(name)
+                    demoted_nodes.append(node)
+                    stats_changed = True
                 elif (
                     total >= PROMOTE_USES
                     and done / total >= PROMOTE_RATE
                     and node.get("evidence") in ("proposed", "own_test", "replayed")
                 ):
+                    st["evidence"] = "effective"
                     node["evidence"] = "effective"
-                    promoted.append(node["name"])
-                    changed = True
-            if changed:
-                self._save()
+                    promoted.append(name)
+                    stats_changed = True
+            if stats_changed:
+                self._save_stats()
+            if demoted_nodes:
+                self._commit_nodes(
+                    f"audit auto-demote {', '.join(demoted)}",
+                    author="system",
+                    changed=demoted_nodes,
+                )
                 self._build()
         return {"promoted": promoted, "demoted": demoted}
 
-    # Changing the tree.
-
-    def _check_learned_guard(self, under, when, do, *, skills=None, places=None) -> None:
-        """Enforce anti-lobotomy, non-shadowing, and R11 evidence gate for agent self-evolution."""
-        if under is None:
-            raise ValueError("learned nodes must attach under learned_reactive, learned_proactive, "
-                             "or an owner situation branch")
-        parent = self.node(under)
-        if parent is None:
-            raise ValueError(f"no node {under!r} to hang it under")
-        anc = self.reflexes.path(under)
-        in_slot = any(slot in anc for slot in EXTENSION_SLOTS)
-        if not in_slot:
-            # Allow hanging under an owner-created non-core branch (strictly below owner_message).
-            top = self.node(anc[0]) if anc else None
-            owner_msg = self.node("owner_message")
-            if top is None or top.get("source") != "owner":
-                raise ValueError("learned nodes must stay inside learned_reactive or learned_proactive")
-            if owner_msg is not None and self._rank(top["name"]) < self._rank("owner_message"):
-                raise ValueError("learned nodes cannot attach above owner_message")
-        if _matches_protected_event(when):
-            raise ValueError("a learned node cannot intercept protected core events")
-        if not do and not is_situation(when):
-            raise ValueError("a learned event rule requires an explicit answer (e.g. {'nothing': True}, {'wake': True}, or {'skill': ...})")
-        if _contains_unconstrained_wildcard(when):
-            raise ValueError("a learned node cannot use unconstrained wildcard event '*'")
-        if "learned_reactive" in anc and _shadows_named(when):
-            raise ValueError("a learned_reactive node cannot use wildcard event '*' that shadows 'named'")
-        if do and "skill" in do:
-            sname = do["skill"]
-            if sname.startswith("builtin."):
-                raise ValueError("a learned node cannot invoke builtin lifecycle skills")
-            if skills is not None:
-                srow = skills.get(sname)
-                if not srow or srow.get("archived"):
-                    raise ValueError(f"skill {sname!r} does not exist or is archived")
-                place_id = when.get("place")
-                pkind = (places or {}).get(place_id, {}).get("kind") if place_id else None
-                ev_level = srow.get("evidence", "proposed")
-                if pkind != "folder" and ev_level != "effective":
-                    raise ValueError(f"skill {sname!r} is {ev_level!r}; external-consequence spaces require 'effective'")
-                if pkind == "folder" and EVIDENCE_RANK.get(ev_level, 0) < EVIDENCE_RANK["own_test"]:
-                    raise ValueError(f"skill {sname!r} has not passed own_test")
-
-    def evolve(self, *, authority, op, name, when=None, do=None, under=None, before=None,
-               about=None, skills=None, places=None, origin=None) -> dict:
-        """Full governed tree evolution (add | edit | move | enable | disable | remove) enforcing
-        provenance authority, anti-lobotomy kernel protection, non-shadowing, and R11 evidence."""
-        if authority not in ("owner", "own"):
-            raise ValueError("only the owner or the agent's own initiative may evolve the behavior tree")
-        if op not in ("add", "edit", "move", "enable", "disable", "remove"):
-            raise ValueError(f"unknown tree_evolve op {op!r}")
-        with self._lock:
-            existing = self.node(name)
-            if authority == "own" and existing is not None:
-                if existing.get("core") or existing.get("source") in ("builtin", "owner"):
-                    raise ValueError(f"cannot {op} protected {existing.get('source')} node {name!r}")
-            if op == "add":
-                target_under = under
-                if authority == "own" and target_under is None:
-                    target_under = "learned_reactive"
-                checked_when = check_condition(when)
-                checked_do = check_answer(do)
-                if authority == "own":
-                    self._check_learned_guard(target_under, checked_when, checked_do, skills=skills, places=places)
-                return self.add(name, checked_when, checked_do, under=target_under, before=before,
-                                about=about or "", source="owner" if authority == "owner" else "learned",
-                                origin=origin)
-            if existing is None:
-                raise ValueError(f"no node {name!r}")
-            if op == "edit":
-                if existing.get("source") == "builtin" and (when is not None or do is not None):
-                    raise ValueError("a built-in reaction's condition and action cannot be changed")
-                new_when = check_condition(when) if when is not None else existing["when"]
-                new_do = check_answer(do) if do is not None else existing.get("do")
-                if any(n.get("under") == name for n in self.data["nodes"]) and not is_situation(new_when):
-                    raise ValueError(f"{name!r} has nodes under it; its condition must stay a situation")
-                if authority == "own":
-                    self._check_learned_guard(existing.get("under"), new_when, new_do, skills=skills, places=places)
-                return self.edit(name, about=about, when=new_when if when is not None else None,
-                                 do=new_do if do is not None else None)
-            if op == "move":
-                if existing.get("source") == "builtin":
-                    raise ValueError("a built-in reaction cannot be moved")
-                if authority == "own":
-                    self._check_learned_guard(under, existing["when"], existing.get("do"), skills=skills, places=places)
-                return self.move(name, under=under, before=before)
-            if op in ("enable", "disable"):
-                if op == "enable" and authority == "own":
-                    self._check_learned_guard(existing.get("under"), existing["when"], existing.get("do"),
-                                              skills=skills, places=places)
-                return self.enable(name, op == "enable")
-            if op == "remove":
-                self.remove(name)
-                return {"removed": name}
-            raise ValueError(f"unknown tree_evolve op {op!r}")
-
-    def add(self, name, when, do, *, under=None, before=None, about="", source="owner", evidence=None,
-            origin=None) -> dict:
-        """A node hung under `under` (None: the root), last there unless `before`."""
-        with self._lock:
-            if not isinstance(name, str) or not name.strip() or len(name) > 80:
-                raise ValueError("a node's name is 1-80 characters")
-            if source not in SOURCES or source == "builtin":
-                raise ValueError("a node is added by the owner or learned")
-            if self.node(name) is not None:
-                raise ValueError(f"a node {name!r} is in the tree already")
-            when = check_condition(when)
-            do = check_answer(do)
-            if under is not None:
-                parent = self.node(under)
-                if parent is None:
-                    raise ValueError(f"no node {under!r} to hang it under")
-                if not is_situation(parent["when"]):
-                    raise ValueError(f"{under!r} answers something that happens once; nodes hang under a situation")
-            row = {"name": name, "about": about or name, "when": when, "do": do, "under": under,
-                   "core": False, "source": source,
-                   "evidence": evidence or ("owner" if source == "owner" else "proposed"),
-                   "enabled": True, "uses": 0, "done": 0, "failed": 0, "created": time.time(),
-                   **({"origin": origin} if origin else {})}
-            nodes = self.data["nodes"]
-            if before is not None:
-                index = next((i for i, n in enumerate(nodes) if n["name"] == before and n.get("under") == under), None)
-                if index is None:
-                    raise ValueError(f"before={before!r} names no node at that place")
-                nodes.insert(index, row)
-            else:
-                nodes.append(row)
-            self._save()
-            self._build()
-            return row
-
-    def move(self, name, *, under=None, before=None) -> dict:
-        with self._lock:
-            node = self.node(name)
-            if node is None:
-                raise ValueError(f"no node {name!r}")
-            if node.get("source") == "builtin":
-                raise ValueError("a built-in reaction cannot be moved")
-            self.data["nodes"].remove(node)
-            try:
-                if under is not None and (under == name or name in self.reflexes.path(under)):
-                    raise ValueError("a node cannot hang under itself")
-                if under is not None:
-                    parent = self.node(under)
-                    if parent is None or not is_situation(parent["when"]):
-                        raise ValueError(f"{under!r} is not a situation node")
-                node["under"] = under
-                nodes = self.data["nodes"]
-                index = next((i for i, n in enumerate(nodes) if n["name"] == before), len(nodes)) if before else len(nodes)
-                nodes.insert(index, node)
-            except ValueError:
-                self.data["nodes"].append(node)
-                raise
-            self._save()
-            self._build()
-            return node
-
-    def edit(self, name, *, about=None, when=None, do=None) -> dict:
-        """Update a node's description, condition, or answer."""
-        with self._lock:
-            node = self.node(name)
-            if node is None:
-                raise ValueError(f"no node {name!r}")
-            if node.get("source") == "builtin" and (when is not None or do is not None):
-                raise ValueError("a built-in reaction's condition and action cannot be changed")
-            if about is not None:
-                node["about"] = str(about).strip() or node["name"]
-            if when is not None:
-                checked = check_condition(when)
-                if any(n.get("under") == name for n in self.data["nodes"]) and not is_situation(checked):
-                    raise ValueError(f"{name!r} has nodes under it; its condition must stay a situation")
-                node["when"] = checked
-            if do is not None:
-                node["do"] = check_answer(do)
-            self._save()
-            self._build()
-            return node
-
-    def enable(self, name, on=True) -> dict:
-        with self._lock:
-            node = self.node(name)
-            if node is None:
-                raise ValueError(f"no node {name!r}")
-            node["enabled"] = bool(on)
-            self._save()
-            self._build()
-            return node
-
-    def remove(self, name) -> None:
-        with self._lock:
-            node = self.node(name)
-            if node is None:
-                raise ValueError(f"no node {name!r}")
-            if node["source"] == "builtin":
-                raise ValueError("a built-in reaction can be disabled, not deleted")
-            gone = {name} | {n["name"] for n in self.data["nodes"] if name in self.reflexes.path(n["name"])}
-            if any(self.node(g).get("source") == "builtin" for g in gone if self.node(g)):
-                raise ValueError("cannot remove a subtree containing a built-in reaction")
-            self.data["nodes"] = [n for n in self.data["nodes"] if n["name"] not in gone]
-            self._save()
-            self._build()
-
-    def set_evidence(self, name, evidence) -> None:
+    def set_evidence(self, name: str, evidence: str) -> None:
         if evidence not in EVIDENCE:
             raise ValueError(f"evidence is one of {', '.join(EVIDENCE)}")
         with self._lock:
             node = self.node(name)
             if node is not None:
+                st = self._node_stats(name)
+                st["evidence"] = evidence
                 node["evidence"] = evidence
-                self._save()
+                self._save_stats()
 
-    # Browsing it like folders.
+    # ── Fractional Ordering & Tree Surgery Algebra (Node Structural Equivalence) ──
 
-    def level(self, path=()) -> dict:
-        """One level of the tree, in order: the nodes under the last name of `path` (the root
-        when empty), each with how many nodes it holds and whether it is on the path of the
-        node that last took over."""
+    def _resolve_parent_and_order(
+        self,
+        *,
+        parent: str | None,
+        before: str | None,
+        after: str | None,
+        order: float | None,
+        do: dict | None,
+        authority: str,
+        exclude: str | None = None,
+    ) -> tuple[str, float]:
+        # Infer parent from `before` or `after` sibling when omitted
+        if parent is None:
+            if before is not None:
+                ref = self.node(before)
+                if ref is None:
+                    raise ValueError(f"before={before!r} names no node in the tree")
+                parent = ref.get("parent")
+            elif after is not None:
+                ref = self.node(after)
+                if ref is None:
+                    raise ValueError(f"after={after!r} names no node in the tree")
+                parent = ref.get("parent")
+            elif isinstance(do, dict) and "inject" in do:
+                parent = "root"
+            else:
+                parent = "dispatch"
+
+        if parent is None:
+            raise ValueError("cannot attach another root node; specify parent='root' or a composite node")
+        pnode = self.node(parent)
+        if pnode is None:
+            raise ValueError(f"no node {parent!r} to hang it under")
+        pkind = _infer_kind(pnode, bool(self._children.get(parent)))
+        if pkind == "leaf" and not is_situation(pnode["when"]):
+            raise ValueError(f"{parent!r} is an event leaf; wrap it first or hang under a composite/situation node")
+
+        sibs = [s for s in self._children.get(parent, ()) if s["name"] != exclude]
+        if order is not None:
+            return parent, float(order)
+        if before is not None:
+            idx = next((i for i, s in enumerate(sibs) if s["name"] == before), None)
+            if idx is None:
+                raise ValueError(f"before={before!r} names no sibling under {parent!r}")
+            target_order = float(sibs[idx]["order"])
+            if idx == 0:
+                return parent, target_order - 10.0
+            prev_order = float(sibs[idx - 1]["order"])
+            mid = (prev_order + target_order) / 2.0
+            return parent, mid if (prev_order < mid < target_order) else (target_order - 1e-4)
+        if after is not None:
+            idx = next((i for i, s in enumerate(sibs) if s["name"] == after), None)
+            if idx is None:
+                raise ValueError(f"after={after!r} names no sibling under {parent!r}")
+            target_order = float(sibs[idx]["order"])
+            if idx == len(sibs) - 1:
+                return parent, target_order + 10.0
+            next_order = float(sibs[idx + 1]["order"])
+            mid = (target_order + next_order) / 2.0
+            return parent, mid if (target_order < mid < next_order) else (target_order + 1e-4)
+
+        # Smart semantic defaults when neither before/after/order is given:
+        # 1. `inject` directly under `root` sits right before `dispatch` (between safety=100 and dispatch=300)
+        if parent == "root" and isinstance(do, dict) and "inject" in do and any(s["name"] == "dispatch" for s in sibs):
+            disp_idx = next(i for i, s in enumerate(sibs) if s["name"] == "dispatch")
+            disp_order = float(sibs[disp_idx]["order"])
+            prev_order = float(sibs[disp_idx - 1]["order"]) if disp_idx > 0 else 200.0
+            return parent, (prev_order + disp_order) / 2.0
+        # 2. `own` node directly under `dispatch` sits right before `named` (after owner_message/owner_calendar_due)
+        if parent == "dispatch" and authority == "own" and any(s["name"] == "named" for s in sibs):
+            named_idx = next(i for i, s in enumerate(sibs) if s["name"] == "named")
+            named_order = float(sibs[named_idx]["order"])
+            prev_order = float(sibs[named_idx - 1]["order"]) if named_idx > 0 else 200.0
+            return parent, (prev_order + named_order) / 2.0
+        return parent, (max(float(s["order"]) for s in sibs) + 10.0) if sibs else 100.0
+
+    def _check_own_skill_and_leaf(self, when: dict, do: dict | None, *, kind: str, skills=None) -> None:
+        is_container = kind in ("selector", "sequence", "parallel") or (do is None and is_situation(when))
+        if not do and not is_container:
+            raise ValueError(
+                "a leaf event rule requires an explicit answer "
+                "(e.g. {'nothing': True}, {'inject': ...}, {'wake': True}, or {'skill': ...})"
+            )
+        if do and "skill" in do:
+            sname = do["skill"]
+            if sname.startswith("builtin."):
+                raise ValueError("cannot attach a builtin lifecycle skill to a soft rule")
+            if skills is not None:
+                srow = skills.get(sname)
+                if not srow or srow.get("archived"):
+                    raise ValueError(f"skill {sname!r} does not exist or is archived")
+                ev_level = srow.get("evidence", "proposed")
+                if EVIDENCE_RANK.get(ev_level, 0) < EVIDENCE_RANK["own_test"]:
+                    raise ValueError(f"skill {sname!r} has not passed own_test")
+
+    def evolve(
+        self,
+        *,
+        authority: str,
+        op: str,
+        name: str = "",
+        when=None,
+        do=None,
+        parent=None,
+        under=None,
+        before=None,
+        after=None,
+        order=None,
+        target: str | None = None,
+        about=None,
+        kind: str | None = None,
+        policy: str | None = None,
+        decorator: dict | None = None,
+        skills=None,
+        places=None,
+        origin=None,
+    ) -> dict[str, Any]:
+        """Governed tree evolution supporting arbitrary-depth Standard BT growth
+        (`add`, `edit`, `move`, `wrap`, `enable`, `disable`, `remove`) backed by atomic Git commits."""
+        if authority not in ("owner", "own"):
+            raise ValueError("only the owner or the agent's own initiative may evolve the behavior tree")
+        if op not in ("add", "edit", "move", "wrap", "enable", "disable", "remove"):
+            raise ValueError(f"unknown tree_evolve op {op!r}")
+        eff_parent = parent if parent is not None else under
+
+        with self._lock:
+            if op == "wrap":
+                tgt_name = str(target or name or "").strip()
+                wrapper_name = str(name if target else (about or f"{tgt_name}_group")).strip()
+                if not target:
+                    raise ValueError("wrap requires `target` (existing node to wrap) and `name` (new composite name)")
+                return self.wrap(
+                    tgt_name,
+                    wrapper_name,
+                    kind=kind or "selector",
+                    when=when,
+                    policy=policy,
+                    about=about or "",
+                    authority=authority,
+                    origin=origin,
+                )
+
+            existing = self.node(name)
+            if authority == "own" and existing is not None:
+                if existing.get("invariant") == "hard":
+                    raise ValueError(f"cannot {op} hard invariant node {name!r}")
+                if (existing.get("origin") or {}).get("by") == "owner":
+                    raise ValueError(f"cannot {op} owner-authored node {name!r}")
+
+            if op == "add":
+                checked_when = check_condition(when if when else {"always": True})
+                checked_do = check_answer(do)
+                checked_dec = check_decorator(decorator)
+                if kind is not None:
+                    eff_kind = str(kind).strip().lower()
+                elif checked_do is not None:
+                    eff_kind = "leaf"
+                else:
+                    eff_kind = "selector" if is_situation(checked_when) else "leaf"
+                if authority == "own":
+                    self._check_own_skill_and_leaf(checked_when, checked_do, kind=eff_kind, skills=skills)
+                node_origin = dict(origin) if isinstance(origin, dict) else {}
+                if authority == "owner" and "by" not in node_origin:
+                    node_origin["by"] = "owner"
+                return self.add(
+                    name,
+                    checked_when,
+                    checked_do,
+                    parent=eff_parent,
+                    before=before,
+                    after=after,
+                    order=order,
+                    about=about or "",
+                    kind=eff_kind,
+                    policy=policy,
+                    decorator=checked_dec,
+                    authority=authority,
+                    origin=node_origin or None,
+                )
+
+            if existing is None:
+                raise ValueError(f"no node {name!r}")
+            if op == "edit":
+                if existing.get("invariant") == "hard" and (when is not None or do is not None or kind is not None):
+                    raise ValueError("a hard invariant node's condition, kind, and action cannot be changed")
+                new_when = check_condition(when) if when is not None else existing["when"]
+                new_do = check_answer(do) if do is not None else existing.get("do")
+                new_dec = check_decorator(decorator) if decorator is not None else existing.get("decorator")
+                new_kind = kind or existing.get("kind") or _infer_kind(existing)
+                if authority == "own":
+                    self._check_own_skill_and_leaf(new_when, new_do, kind=new_kind, skills=skills)
+                return self.edit(
+                    name,
+                    about=about,
+                    when=new_when if when is not None else None,
+                    do=new_do if do is not None else None,
+                    kind=kind,
+                    policy=policy,
+                    decorator=new_dec if decorator is not None else None,
+                    authority=authority,
+                )
+            if op == "move":
+                return self.move(name, parent=eff_parent, before=before, after=after, order=order, authority=authority)
+            if op in ("enable", "disable"):
+                return self.enable(name, op == "enable", authority=authority)
+            if op == "remove":
+                self.remove(name, authority=authority)
+                return {"removed": name}
+            raise ValueError(f"unknown tree_evolve op {op!r}")
+
+    def add(
+        self,
+        name: str,
+        when,
+        do,
+        *,
+        parent=None,
+        under=None,
+        before=None,
+        after=None,
+        order: float | None = None,
+        about: str = "",
+        kind: str | None = None,
+        policy: str | None = None,
+        decorator: dict | None = None,
+        invariant: str = "soft",
+        authority: str = "owner",
+        evidence: str | None = None,
+        origin=None,
+    ) -> dict[str, Any]:
+        """Add any Standard Behavior Tree node under `parent` (alias `under`), validating all
+        invariants and creating one atomic native Git commit."""
+        with self._lock:
+            if not isinstance(name, str) or not name.strip() or len(name) > 80:
+                raise ValueError("a node's name is 1-80 characters")
+            if invariant not in INVARIANTS:
+                raise ValueError(f"invariant must be one of {', '.join(INVARIANTS)}")
+            if authority == "own" and invariant == "hard":
+                raise ValueError("agent cannot create invariant='hard' nodes")
+            if self.node(name) is not None:
+                raise ValueError(f"a node {name!r} is in the tree already")
+            when = check_condition(when if when else {"always": True})
+            do = check_answer(do)
+            dec = check_decorator(decorator)
+            eff_kind = str(kind or ("leaf" if do is not None else "selector")).strip().lower()
+            if eff_kind not in NODE_KINDS:
+                raise ValueError(f"node kind must be one of {', '.join(NODE_KINDS)}")
+            eff_policy = None
+            if eff_kind == "parallel":
+                eff_policy = str(policy or "collect").strip().lower()
+                if eff_policy not in PARALLEL_POLICIES:
+                    raise ValueError(f"parallel policy must be one of {', '.join(PARALLEL_POLICIES)}")
+
+            raw_parent = parent if parent is not None else under
+            eff_parent, eff_order = self._resolve_parent_and_order(
+                parent=raw_parent, before=before, after=after, order=order, do=do, authority=authority,
+            )
+            node_origin = dict(origin) if isinstance(origin, dict) else ({"by": "owner"} if authority == "owner" else None)
+            candidate = _canonical_node_payload({
+                "name": name,
+                "parent": eff_parent,
+                "order": eff_order,
+                "kind": eff_kind,
+                **({"policy": eff_policy} if eff_policy else {}),
+                **({"decorator": dec} if dec else {}),
+                "invariant": invariant,
+                "enabled": True,
+                "about": about or name,
+                "when": when,
+                "do": do,
+                **({"origin": node_origin} if node_origin else {}),
+            })
+            proposed = self._raw_nodes_map()
+            proposed[name] = candidate
+            validate_tree_invariants(proposed, authority=authority)
+
+            if evidence:
+                self._node_stats(name)["evidence"] = evidence
+                self._save_stats()
+            self._commit_nodes(f"add {eff_kind} {name} under {eff_parent}", author=authority, changed=[candidate])
+            self._reload_from_disk()
+            return self.node(name)
+
+    def wrap(
+        self,
+        target: str,
+        wrapper_name: str,
+        *,
+        kind: str = "selector",
+        when=None,
+        policy: str | None = None,
+        about: str = "",
+        authority: str = "owner",
+        origin=None,
+    ) -> dict[str, Any]:
+        """Wrap an existing `soft` node `target` in-place inside a new composite container
+        `wrapper_name`, allowing any leaf to organically split into a deep semantic subtree."""
+        with self._lock:
+            tgt = self.node(target)
+            if tgt is None:
+                raise ValueError(f"no node {target!r} to wrap")
+            if target == "root":
+                raise ValueError("cannot wrap 'root'")
+            if authority == "own" and tgt.get("invariant") == "hard":
+                raise ValueError(f"cannot wrap hard invariant node {target!r}")
+            if authority == "own" and (tgt.get("origin") or {}).get("by") == "owner":
+                raise ValueError(f"cannot wrap owner-authored node {target!r}")
+            if not isinstance(wrapper_name, str) or not wrapper_name.strip() or len(wrapper_name) > 80:
+                raise ValueError("wrapper name must be 1-80 characters")
+            if self.node(wrapper_name) is not None:
+                raise ValueError(f"a node {wrapper_name!r} is in the tree already")
+            eff_kind = str(kind or "selector").strip().lower()
+            if eff_kind not in ("selector", "sequence", "parallel"):
+                raise ValueError("wrap kind must be selector, sequence, or parallel")
+            eff_policy = None
+            if eff_kind == "parallel":
+                eff_policy = str(policy or "collect").strip().lower()
+                if eff_policy not in PARALLEL_POLICIES:
+                    raise ValueError(f"parallel policy must be one of {', '.join(PARALLEL_POLICIES)}")
+            checked_when = check_condition(when if when else {"always": True})
+            node_origin = dict(origin) if isinstance(origin, dict) else ({"by": "owner"} if authority == "owner" else None)
+
+            wrapper = _canonical_node_payload({
+                "name": wrapper_name,
+                "parent": tgt["parent"],
+                "order": float(tgt["order"]),
+                "kind": eff_kind,
+                **({"policy": eff_policy} if eff_policy else {}),
+                "invariant": "soft",
+                "enabled": True,
+                "about": about or wrapper_name,
+                "when": checked_when,
+                "do": None,
+                **({"origin": node_origin} if node_origin else {}),
+            })
+            updated_tgt = _canonical_node_payload(tgt)
+            updated_tgt["parent"] = wrapper_name
+            updated_tgt["order"] = 100.0
+
+            proposed = self._raw_nodes_map()
+            proposed[wrapper_name] = wrapper
+            proposed[target] = updated_tgt
+            validate_tree_invariants(proposed, authority=authority)
+
+            self._commit_nodes(
+                f"wrap {target} inside {wrapper_name} ({eff_kind})",
+                author=authority,
+                changed=[wrapper, updated_tgt],
+            )
+            self._reload_from_disk()
+            return self.node(wrapper_name)
+
+    def move(
+        self,
+        name: str,
+        *,
+        parent=None,
+        under=None,
+        before=None,
+        after=None,
+        order: float | None = None,
+        authority: str = "owner",
+    ) -> dict[str, Any]:
+        """Reparent and/or reorder a `soft` node via fractional `order` (touches 1 file)."""
+        with self._lock:
+            node = self.node(name)
+            if node is None:
+                raise ValueError(f"no node {name!r}")
+            if name == "root" or node.get("invariant") == "hard":
+                raise ValueError(f"hard invariant node {name!r} cannot be moved")
+            raw_parent = parent if parent is not None else under
+            if raw_parent is None and before is None and after is None:
+                raw_parent = node.get("parent")
+            eff_parent, eff_order = self._resolve_parent_and_order(
+                parent=raw_parent, before=before, after=after, order=order,
+                do=node.get("do"), authority=authority, exclude=name,
+            )
+            if eff_parent == name or name in self.path_of(eff_parent):
+                raise ValueError("a node cannot hang under itself")
+
+            updated = _canonical_node_payload(node)
+            updated["parent"] = eff_parent
+            updated["order"] = eff_order
+            proposed = self._raw_nodes_map()
+            proposed[name] = updated
+            validate_tree_invariants(proposed, authority=authority)
+
+            self._commit_nodes(f"move {name} under {eff_parent}", author=authority, changed=[updated])
+            self._reload_from_disk()
+            return self.node(name)
+
+    def edit(
+        self,
+        name: str,
+        *,
+        about=None,
+        when=None,
+        do=None,
+        kind: str | None = None,
+        policy: str | None = None,
+        decorator: dict | None = None,
+        authority: str = "owner",
+    ) -> dict[str, Any]:
+        """Update a node's description, condition, action, composite kind, or decorator."""
+        with self._lock:
+            node = self.node(name)
+            if node is None:
+                raise ValueError(f"no node {name!r}")
+            if node.get("invariant") == "hard" and (when is not None or do is not None or kind is not None):
+                raise ValueError("a hard invariant node's condition, kind, and action cannot be changed")
+            updated = _canonical_node_payload(node)
+            if about is not None:
+                updated["about"] = str(about).strip() or name
+            if kind is not None:
+                k = str(kind).strip().lower()
+                if k not in NODE_KINDS:
+                    raise ValueError(f"node kind must be one of {', '.join(NODE_KINDS)}")
+                updated["kind"] = k
+                if k == "parallel" and "policy" not in updated:
+                    updated["policy"] = "collect"
+                elif k != "parallel":
+                    updated.pop("policy", None)
+            if policy is not None:
+                p = str(policy).strip().lower()
+                if p not in PARALLEL_POLICIES:
+                    raise ValueError(f"parallel policy must be one of {', '.join(PARALLEL_POLICIES)}")
+                updated["policy"] = p
+            if decorator is not None:
+                dec = check_decorator(decorator)
+                if dec:
+                    updated["decorator"] = dec
+                else:
+                    updated.pop("decorator", None)
+            if when is not None:
+                checked = check_condition(when)
+                if self._children.get(name) and _infer_kind(updated, True) == "leaf" and not is_situation(checked):
+                    raise ValueError(f"{name!r} has children; its condition must stay a situation or composite")
+                updated["when"] = checked
+            if do is not None:
+                updated["do"] = check_answer(do)
+
+            proposed = self._raw_nodes_map()
+            proposed[name] = updated
+            validate_tree_invariants(proposed, authority=authority)
+
+            self._commit_nodes(f"edit {name}", author=authority, changed=[updated])
+            self._reload_from_disk()
+            return self.node(name)
+
+    def enable(self, name: str, on: bool = True, *, authority: str = "owner") -> dict[str, Any]:
+        with self._lock:
+            node = self.node(name)
+            if node is None:
+                raise ValueError(f"no node {name!r}")
+            if name == "root" and not on:
+                raise ValueError("'root' cannot be disabled")
+            if authority == "own" and node.get("invariant") == "hard":
+                raise ValueError(f"cannot {'enable' if on else 'disable'} hard invariant node {name!r}")
+            updated = _canonical_node_payload(node)
+            updated["enabled"] = bool(on)
+            proposed = self._raw_nodes_map()
+            proposed[name] = updated
+            validate_tree_invariants(proposed, authority=authority)
+
+            self._commit_nodes(f"{'enable' if on else 'disable'} {name}", author=authority, changed=[updated])
+            self._reload_from_disk()
+            return self.node(name)
+
+    def remove(self, name: str, *, authority: str = "owner") -> None:
+        with self._lock:
+            node = self.node(name)
+            if node is None:
+                raise ValueError(f"no node {name!r}")
+            if name == "root" or node.get("invariant") == "hard":
+                raise ValueError("a hard invariant node cannot be deleted")
+            gone = self.subtree_names(name)
+            if any((self.node(g) or {}).get("invariant") == "hard" for g in gone):
+                raise ValueError("cannot remove a subtree containing a hard invariant node")
+            proposed = {k: v for k, v in self._raw_nodes_map().items() if k not in gone}
+            validate_tree_invariants(proposed, authority=authority)
+
+            self._commit_nodes(f"remove {name}", author=authority, removed=sorted(gone))
+            self._reload_from_disk()
+
+    # ── Real Native Git Branching, Merging, Rebasing & Distribution ──
+
+    def git_status(self) -> dict[str, Any]:
+        with self._lock:
+            return self.git.status()
+
+    def git_branches(self) -> list[str]:
+        with self._lock:
+            return self.git.branches()
+
+    def git_log(self, limit: int = 20) -> list[dict[str, str]]:
+        with self._lock:
+            return self.git.log(limit=limit)
+
+    def git_diff(self, ref_a: str | None = None, ref_b: str | None = None) -> str:
+        with self._lock:
+            return self.git.diff(ref_a, ref_b)
+
+    def git_branch(self, name: str, *, start_point: str | None = None, delete: bool = False) -> dict[str, Any]:
+        with self._lock:
+            return self.git.branch(name, start_point=start_point, delete=delete)
+
+    def git_checkout(self, ref: str, *, create: bool = False, start_point: str | None = None) -> dict[str, Any]:
+        with self._lock:
+            out = self.git.checkout(ref, create=create, start_point=start_point, validator=self._validate_loaded_nodes)
+            self._reload_from_disk()
+            return out
+
+    def git_merge(self, source_ref: str, *, strategy_option: str | None = None) -> dict[str, Any]:
+        with self._lock:
+            out = self.git.merge(source_ref, strategy_option=strategy_option, validator=self._validate_loaded_nodes)
+            if out.get("ok"):
+                self._reload_from_disk()
+            return out
+
+    def git_rebase(self, onto_ref: str) -> dict[str, Any]:
+        with self._lock:
+            out = self.git.rebase(onto_ref, validator=self._validate_loaded_nodes)
+            if out.get("ok"):
+                self._reload_from_disk()
+            return out
+
+    def git_cherry_pick(self, commit_ref: str) -> dict[str, Any]:
+        with self._lock:
+            out = self.git.cherry_pick(commit_ref, validator=self._validate_loaded_nodes)
+            if out.get("ok"):
+                self._reload_from_disk()
+            return out
+
+    def git_revert(self, commit_ref: str) -> dict[str, Any]:
+        with self._lock:
+            out = self.git.revert(commit_ref, validator=self._validate_loaded_nodes)
+            if out.get("ok"):
+                self._reload_from_disk()
+            return out
+
+    def git_reset(self, ref: str) -> dict[str, Any]:
+        with self._lock:
+            out = self.git.reset(ref, validator=self._validate_loaded_nodes)
+            if out.get("ok"):
+                self._reload_from_disk()
+            return out
+
+    def git_pull(self, remote: str = "origin", branch: str | None = None) -> dict[str, Any]:
+        with self._lock:
+            out = self.git.pull(remote, branch, validator=self._validate_loaded_nodes)
+            if out.get("ok"):
+                self._reload_from_disk()
+            return out
+
+    # ── Browsing & Introspection ──
+
+    def level(self, path=()) -> dict[str, Any]:
         path = [name for name in path if name]
-        under = path[-1] if path else None
-        if under is not None and self.node(under) is None:
-            raise ValueError(f"no node {under!r}")
+        parent = path[-1] if path else None
+        if parent is not None and self.node(parent) is None:
+            raise ValueError(f"no node {parent!r}")
         rows = []
-        for node in self._in_order():
-            if node.get("under") != under:
-                continue
-            below = [n for n in self.data["nodes"] if node["name"] in self.reflexes.path(n["name"])[:-1]]
-            rows.append({"name": node["name"], "about": node.get("about"), "when": node["when"], "do": node.get("do"),
-                         "source": node["source"], "evidence": node.get("evidence"), "enabled": node.get("enabled", True),
-                         "core": bool(node.get("core")), "slot": bool(node.get("slot")),
-                         "uses": node.get("uses", 0), "done": node.get("done", 0), "failed": node.get("failed", 0),
-                         "children": len(below), "last": node.get("last"), "lit": node["name"] in self.lit,
-                         "origin": node.get("origin")})
+        for node in self._children.get(parent, ()):
+            below = self.subtree_names(node["name"]) - {node["name"]}
+            rows.append({
+                "name": node["name"],
+                "about": node.get("about"),
+                "parent": node.get("parent"),
+                "under": node.get("parent"),
+                "order": node.get("order"),
+                "kind": _infer_kind(node, bool(below)),
+                **({"policy": node["policy"]} if node.get("policy") else {}),
+                **({"decorator": node["decorator"]} if node.get("decorator") else {}),
+                "invariant": node.get("invariant", "soft"),
+                "core": node.get("invariant") == "hard",
+                "editable": node.get("invariant") != "hard",
+                "when": node["when"],
+                "do": node.get("do"),
+                "evidence": node.get("evidence"),
+                "enabled": node.get("enabled", True),
+                "uses": node.get("uses", 0),
+                "done": node.get("done", 0),
+                "failed": node.get("failed", 0),
+                "children": len(below),
+                "last": node.get("last"),
+                "lit": node["name"] in self.lit,
+                "origin": node.get("origin"),
+            })
         return {"path": path, "nodes": rows}
 
-    def full(self) -> dict:
-        """The whole tree as a nested hierarchy for an explorer-style two-pane editor."""
+    def full(self) -> dict[str, Any]:
         with self._lock:
-            by_parent: dict[str | None, list[dict]] = {}
-            for node in self._in_order():
-                by_parent.setdefault(node.get("under"), []).append(node)
-
-            def build(parent: str | None) -> list[dict]:
+            def build(parent: str | None) -> list[dict[str, Any]]:
                 out = []
-                for node in by_parent.get(parent, ()):
+                for node in self._children.get(parent, ()):
                     kids = build(node["name"])
                     out.append({
-                        "name": node["name"], "about": node.get("about") or node["name"],
-                        "when": node["when"], "do": node.get("do"), "under": node.get("under"),
-                        "core": bool(node.get("core")), "slot": bool(node.get("slot")),
-                        "source": node["source"], "evidence": node.get("evidence"),
-                        "enabled": node.get("enabled", True), "uses": node.get("uses", 0),
-                        "done": node.get("done", 0), "failed": node.get("failed", 0),
-                        "last": node.get("last"), "lit": node["name"] in self.lit,
-                        "origin": node.get("origin"), "situation": is_situation(node["when"]),
+                        "name": node["name"],
+                        "about": node.get("about") or node["name"],
+                        "parent": node.get("parent"),
+                        "under": node.get("parent"),
+                        "order": node.get("order"),
+                        "kind": _infer_kind(node, bool(kids)),
+                        **({"policy": node["policy"]} if node.get("policy") else {}),
+                        **({"decorator": node["decorator"]} if node.get("decorator") else {}),
+                        "invariant": node.get("invariant", "soft"),
+                        "core": node.get("invariant") == "hard",
+                        "editable": node.get("invariant") != "hard",
+                        "when": node["when"],
+                        "do": node.get("do"),
+                        "evidence": node.get("evidence"),
+                        "enabled": node.get("enabled", True),
+                        "uses": node.get("uses", 0),
+                        "done": node.get("done", 0),
+                        "failed": node.get("failed", 0),
+                        "last": node.get("last"),
+                        "lit": node["name"] in self.lit,
+                        "origin": node.get("origin"),
+                        "situation": is_situation(node["when"]) or _infer_kind(node, bool(kids)) in ("selector", "sequence", "parallel"),
                         "children": kids,
                     })
                 return out
 
-            return {"nodes": build(None), "lit": list(self.lit)}
+            st = self.git.status()
+            return {
+                "format": FORMAT,
+                "root": self._manifest.get("root", "root"),
+                "nodes": build(None),
+                "lit": list(self.lit),
+                "git": {
+                    "available": st["git"],
+                    "branch": st["branch"],
+                    "head": st["head"][:10] if st["head"] else "",
+                    "clean": st["clean"],
+                    "branches": self.git.branches(),
+                    "log": self.git.log(limit=12),
+                },
+            }
 
-    def describe(self) -> str:
-        """The tree as the model is told of it: one line a node, indented under its parent."""
+    def describe(self, root_name: str | None = None) -> str:
+        """Compact tree outline for the model or audit reports (shows composite kind, invariant,
+        decorators, when condition, and action)."""
         lines = []
+        target = root_name or self._manifest.get("root", "root")
+        allowed = self.subtree_names(target) if self.node(target) else None
+        base_depth = (len(self.path_of(target)) - 1) if self.node(target) else 0
         for node in self._in_order():
-            depth = len(self.reflexes.path(node["name"])) - 1
+            if allowed is not None and node["name"] not in allowed:
+                continue
+            depth = max(0, len(self.path_of(node["name"])) - 1 - base_depth)
+            kids = self._children.get(node["name"], ())
+            kind = _infer_kind(node, bool(kids))
+            badge = {"selector": "?", "sequence": "->", "parallel": "=>", "leaf": "•"}.get(kind, "•")
             answer = node.get("do") or {}
-            does = next(iter(answer), "—") if answer else ("(extension slot)" if node.get("slot") else "(gate)")
-            lines.append("  " * depth + f"- {node['name']}: {node.get('about')} [{json.dumps(node['when'], ensure_ascii=False)}"
-                         f" → {does}]{'' if node.get('enabled', True) else ' (disabled)'}")
+            does = next(iter(answer), "—") if answer else f"({kind})"
+            dec_txt = f" @{json.dumps(node['decorator'], ensure_ascii=False)}" if node.get("decorator") else ""
+            inv_txt = " [hard]" if node.get("invariant") == "hard" else ""
+            lines.append(
+                "  " * depth
+                + f"- [{badge}] {node['name']}{inv_txt}: {node.get('about')} "
+                + f"[{json.dumps(node['when'], ensure_ascii=False)}{dec_txt} → {does}]"
+                + ("" if node.get("enabled", True) else " (disabled)")
+            )
         return "\n".join(lines)
