@@ -1110,7 +1110,7 @@ class Life:
         )
         return {"chat": chat, "commands": rows}
 
-    def say(self, chat, text, *, channel=None, wait=False, timeout=600, files=(), client_id=None):
+    def say(self, chat, text, *, channel=None, wait=False, timeout=600, files=(), client_id=None, reply_to=None):
         """The owner said `text` in `chat` (any frontend, or their private chat in a channel),
         with `files`: ids of attachments of that chat (chats.attach)."""
         from . import commands as slash_commands
@@ -1138,6 +1138,7 @@ class Life:
                                         "data": {"text": text, "channel": channel}}))
         cid = str(client_id).strip() if client_id else None
         job = Job("owner", chat, text=text, channel=channel, queued=self.clock(),
+                  **({"reply_to": list(reply_to)} if reply_to else {}),
                   **({"expanded_text": expanded.prompt, "command": expanded.name} if expanded is not None else {}),
                   **({"files": attached} if attached else {}),
                   **({"client_id": cid} if cid else {}))
@@ -1403,16 +1404,25 @@ class Life:
         elif action == "rewind":
             if seq is None:
                 raise Problem("seq is required to rewind", "choose a message to rewind to", code="no_record")
+            if not any(int(row.get("seq") or 0) == int(seq) for row in self.chats.read(chat, after=int(seq) - 1, limit=0)):
+                raise Problem(f"no record #{int(seq)} in this chat", "pick an earlier message to rewind to",
+                              code="no_record")
             self.stop(chat, hold=True)
-            result = self.chats.rewind(chat, int(seq))
+            # The session first: closing it may save its state, which the rewind then trims
+            # (the other way round, its old messages and summary came back).
             old_session = self.sessions.pop(chat, None)
             if old_session is not None:
                 old_session.close()
-            # Clear saved TaskRun checkpoint so the rewound chat starts cleanly from the rewound state.
+            # The run's checkpoint first: if it cannot go, nothing was taken back yet and the
+            # rewind can be tried again (the model would otherwise bring the old run back).
             run_dir = self.chats.folder(chat) / "run"
             if run_dir.exists():
                 import shutil
                 shutil.rmtree(run_dir, ignore_errors=True)
+                if run_dir.exists():
+                    raise Problem("the chat's saved run could not be removed", f"remove {run_dir} and try again",
+                                  code="rewind_incomplete")
+            result = self.chats.rewind(chat, int(seq))
             restored = False
             if restore_files and result.get("checkpoint"):
                 folder = self._chat_folder(chat)
@@ -1714,8 +1724,10 @@ class Life:
             # The owner's private chat in a channel joins the main conversation.
             if self._answer_code(data.get("text") or "", place):
                 return
-            self.say(MAIN, data.get("text") or "", channel=self.places[place].row.get("channel"))
-            self.reply_to[MAIN] = (place, data.get("message"))
+            # The reply goes to this message: kept on its own job (a second message before the
+            # first was answered took the first's reply when this was one per chat).
+            self.say(MAIN, data.get("text") or "", channel=self.places[place].row.get("channel"),
+                     reply_to=(place, data.get("message")))
             return
         scope = self._event_scope(place, kind, entry)
         event = {"seq": row["seq"], "time": row["time"], "kind": kind, "scope": scope, "place": place, "data": data,
@@ -5111,7 +5123,7 @@ class Life:
                                       **({"client_id": job.data["client_id"]} if job.data.get("client_id") else {}))
                 if answer and not str(job.data.get("text") or "").strip():
                     self._maybe_auto_title(chat, answer)
-                self._deliver(chat, answer, channel=job.data.get("channel"))
+                self._deliver(chat, answer, channel=job.data.get("channel"), reply_to=job.data.get("reply_to"))
                 return {"answer": answer, "chat": chat, "_settled_source": "dialogue"}
             if is_review_only:
                 vocab = self.compiler.live_vocabulary() if hasattr(self, "compiler") else {}
@@ -5384,8 +5396,9 @@ class Life:
         the place gives it (SpacePlace.act: end, result, reason {code, text, data}, ...); one
         this life refuses has the same shape."""
         meta = self.chats.meta(chat)
-        place = self.places.get(meta.get("place")) or (self.places.get(self.reply_to.get(chat, (None,))[0])
-                                                       if chat == MAIN else None)
+        running = self.current.get(chat)
+        target = (running.data.get("reply_to") if running is not None else None) or self.reply_to.get(chat, (None,))
+        place = self.places.get(meta.get("place")) or (self.places.get(target[0]) if chat == MAIN else None)
 
         def refused(code, text, end="refused"):
             return {"end": end, "reason": {"code": code, "text": text}}
@@ -5990,14 +6003,14 @@ class Life:
 
         return submit_check, self._session_approval(chat, row)
 
-    def _deliver(self, chat, answer, *, channel=None, events=()):
+    def _deliver(self, chat, answer, *, channel=None, events=(), reply_to=None):
         """A reply goes back where it was asked: the place's chat (a reply to the message that
         woke it), or the owner's channel chat."""
         if not answer:
             return
         meta = self.chats.meta(chat)
-        if chat == MAIN and channel and chat in self.reply_to:
-            place, message = self.reply_to.pop(chat)
+        if chat == MAIN and channel and (reply_to or chat in self.reply_to):
+            place, message = reply_to if reply_to else self.reply_to.pop(chat)
             found = self.places.get(place)
             verb = ((self.channel_kinds.get(place) or {}).get("messages") or {}).get("reply")
             if found is not None and hasattr(found, "act") and verb:

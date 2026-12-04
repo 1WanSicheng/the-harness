@@ -216,6 +216,43 @@ REACTION_MAX_LEN = 16
 ATTACHMENT_BYTES = 20 * 1024 * 1024
 
 
+REWOUND_CHARS, REWOUND_LINES, REWOUND_MESSAGE = 12000, 60, 4000
+REWOUND_HEAD = ("The conversation before this point, as kept after the owner rewound it (anything said "
+                "after it was taken back):")
+COMPACTION_KEEPS = 2   # the messages a compaction keeps as they were (session.compact)
+
+
+def rewound_summary(rows, *, earlier: str | None = None) -> str:
+    """The conversation kept by a rewind, as the summary the next turn reads: the summary of
+    the last compaction kept (else `earlier`, one whose record was pruned before all kept
+    records), then the owner's messages and the replies the compaction kept and after it,
+    newest kept when it is long; empty when nothing was said."""
+    base, dialogue = earlier, []
+    for row in rows:
+        if row.get("event") == "compacted" and row.get("summary"):
+            # A compaction summarizes all but the last exchange, which stays as it was.
+            base, dialogue = str(row["summary"]), dialogue[-COMPACTION_KEEPS:]
+            continue
+        text = str(row.get("text") or "").strip()
+        files = [str(item.get("name") or "file") for item in row.get("files") or () if isinstance(item, dict)]
+        if files:
+            text = (text + " " if text else "") + f"(attached: {', '.join(files)})"
+        if not text:
+            continue
+        if row.get("event") == "user":
+            dialogue.append(f"[user] {text[:REWOUND_MESSAGE]}")
+        elif row.get("event") == "reply":
+            dialogue.append(f"[assistant] {text[:REWOUND_MESSAGE]}")
+    base_part = f"Earlier summary: {base[:4000]}" if base else ""
+    dialogue = dialogue[-REWOUND_LINES:]
+    budget = REWOUND_CHARS - len(REWOUND_HEAD) - len(base_part) - 2
+    while dialogue and sum(len(line) + 1 for line in dialogue) > budget:
+        dialogue.pop(0)
+    if not base_part and not dialogue:
+        return ""
+    return "\n".join([REWOUND_HEAD, *([base_part] if base_part else []), *dialogue])
+
+
 class Chats:
     """The chats of one identity (its sessions/ folder and sessions/chats.db SQLite WAL store)."""
 
@@ -1289,6 +1326,12 @@ class Chats:
                     if cp.get("target_seq") == target_seq and cp.get("checkpoint"):
                         checkpoint = cp["checkpoint"]
                         break
+            # A compaction at or after the target: its summary may hold what goes (rewinding to
+            # a compaction takes it back too).
+            compacted_after = conn.execute(
+                "SELECT 1 FROM records WHERE chat = ? AND event = 'compacted' AND seq >= ? LIMIT 1",
+                (target_chat, target_seq),
+            ).fetchone() is not None
             conn.execute("DELETE FROM records WHERE chat = ? AND seq >= ?", (target_chat, target_seq))
             conn.execute("DELETE FROM migrated_legacy WHERE chat = ?", (target_chat,))
             conn.commit()
@@ -1307,28 +1350,25 @@ class Chats:
                 if rec is not None:
                     kept_rows.append(rec)
             self._seq[target_chat] = kept_rows[-1]["seq"] if kept_rows else 0
-            # Synchronize Session's state.json context so the model forgets everything from `seq` onwards
+            # The model's own context (the run's checkpoint) is cleared by the rewind; what the
+            # next turn carries of the past is rebuilt from the records kept, and a summary of
+            # a compaction made at or after the target (it may hold what goes) is not kept.
             state_path = folder / "state.json"
-            if state_path.exists():
-                state = read(state_path, None)
-                if isinstance(state, dict) and isinstance(state.get("messages"), list):
-                    msg_idx = target.get("msg_index")
-                    if isinstance(msg_idx, int) and 0 <= msg_idx <= len(state["messages"]):
-                        state["messages"] = state["messages"][:msg_idx]
-                    else:
-                        # Fallback for older records without msg_index: trim from matching user message
-                        kept_users = sum(1 for r in kept_rows if r.get("event") == "user")
-                        seen_u, cut = 0, 0
-                        for idx, msg in enumerate(state["messages"]):
-                            if msg.get("role") == "user":
-                                if seen_u >= kept_users:
-                                    cut = idx
-                                    break
-                                seen_u += 1
-                            cut = idx + 1
-                        state["messages"] = state["messages"][:cut]
-                    state["pending"] = None
-                    save(state_path, state)
+            state = read(state_path, None) if state_path.exists() else None
+            if not isinstance(state, dict):
+                state = {"schema": 1, "identity": getattr(self.identity, "id", None), "messages": [],
+                         "summary": "", "pending": None}
+            # A summary with no compaction record left is kept only when the records were pruned
+            # (the compaction was before every record kept, so before the target).
+            pruned = bool(self.meta(target_chat).get("pruned_before"))
+            current = state.get("summary") or ""
+            # One an earlier rewind wrote is the transcript's, not a compaction's: not kept.
+            earlier = current if pruned and not compacted_after and current and \
+                not current.startswith(REWOUND_HEAD) else None
+            state["messages"] = []   # the mirror of a run that is gone (its indexes no longer match)
+            state["pending"] = None
+            state["summary"] = rewound_summary(kept_rows, earlier=earlier)
+            save(state_path, state)
             last_updated = float(self.meta(target_chat).get("created") or 0)
             last_preview = ""
             needs_plan = False
