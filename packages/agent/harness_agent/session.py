@@ -607,6 +607,8 @@ class Session:
         self.stopping = None
         self.cancellation = None
         self._lock = threading.RLock()
+        # Whether the current run's driver thread still runs (it answers the turns).
+        self._driver_alive = False
         self._task_run = None
         self._task_thread: threading.Thread | None = None
         self._release_env = None
@@ -1344,23 +1346,38 @@ class Session:
             self._ready_event.clear()
             self._task_run = run
             self._release_env = release_env
+            failed: list[Exception] = []
+            self._driver_alive = True
 
             def _driver():
                 try:
                     prepare_env()
                     run.run()
                 except Exception as error:
-                    self._record_error(error)
+                    failed.append(error)
+                    if self._task_run is run:   # an earlier run's late error is not the current one's
+                        self._record_error(error)
                 finally:
-                    self._ready_event.set()
-                    if self._in_turn and not self._turn_event.is_set():
-                        self._turn_outcome = ("error", None)
-                        self._turn_event.set()
+                    # Only the current run's driver speaks for the session: one that ended late
+                    # (after a timed-out start was replaced) must not stop its replacement.
+                    # The flag is cleared before a waiting turn is checked; a turn sets _in_turn
+                    # before it checks the flag, so one of the two always sees the other.
+                    current = self._task_run is run
+                    if current:
+                        self._driver_alive = False
+                    if current or self._task_run is None:
+                        self._ready_event.set()
+                        # A turn still waiting ends; when the run was closed (no run now) too,
+                        # but never a replacement's turn.
+                        if self._in_turn and not self._turn_event.is_set():
+                            self._turn_outcome = ("error", None)
+                            self._turn_event.set()
                     try:
                         release_env()
                     except Exception:
                         pass
-                    self._close_browser_bridge()
+                    if current or self._task_run is None:
+                        self._close_browser_bridge()
 
             thread = threading.Thread(target=_driver, name=f"brain-{self.id}", daemon=True)
             self._task_thread = thread
@@ -1384,8 +1401,9 @@ class Session:
             self.on_live_step(None)
         if self.stopping:
             raise Interrupted(self.stopping)
-        if self._task_run is None or self._task_run.status in ("FINISHED", "ERROR"):
-            err = self._last_error
+        if failed or self._task_run is None or self._task_run.status in ("FINISHED", "ERROR"):
+            # A workspace that failed to prepare leaves the TaskRun idle with no driver.
+            err = failed[0] if failed else self._last_error
             if err is not None:
                 raise (self.explain(err) if self.explain is not None else err) from None
             raise RuntimeError("chat brain failed to start")
@@ -1879,6 +1897,12 @@ class Session:
         self._wake_delivered_texts = []
         self._in_turn = True
         try:
+            if self._task_thread is not None and not self._driver_alive:
+                # The driver ended between startup and this turn: nothing would answer it.
+                err = self._last_error
+                if err is not None:
+                    raise (self.explain(err) if self.explain is not None else err) from None
+                raise RuntimeError("chat brain stopped before the turn began")
             run.turn_whose = self.whose
             run.chat = _ExplainingChat(self.chat, self._record_error)
             run.host_tools = self._host_tools(run)
@@ -1925,7 +1949,10 @@ class Session:
             raise RuntimeError(msg)
         if self._is_silent_by_default_wake():
             return "\n\n".join(self._wake_sent_texts) if self._wake_sent_texts else None
-        if reason == "done" or self._silent_tool_note is not None:
+        if reason not in ("answer", "reply") or self._silent_tool_note is not None:
+            # Only an answer (a native run's) or a reply (an ACP agent's) has text: a turn that
+            # ended otherwise (done, closed, out of budget or time) gives none, not what an
+            # earlier turn said.
             return None
         if self._inline_title_active and isinstance(result, str):
             _, clean_body = extract_inline_title(result)
@@ -2275,6 +2302,8 @@ class Session:
                 asked += " Your owner asks of this summary: " + str(instructions)[:2000]
 
             def _ask_summary(payload_obj) -> str:
+                if self.stopping:
+                    raise Interrupted(self.stopping)
                 payload = [{"role": "user", "content": json.dumps(payload_obj, ensure_ascii=False)}]
                 started = time.monotonic()
                 reply = self.chat.complete(asked, payload)
@@ -2328,6 +2357,9 @@ class Session:
                         summary = _chunked_summary(parse_context_overflow_limit(error) or ctx_win)
                     else:
                         raise
+            if self.stopping:
+                # Stopped during the summary call: the history stays as it was.
+                raise Interrupted(self.stopping)
             self.state["summary"] = summary
             self._event("compacted", source_sha256=sha256(prefix), summary=summary, messages=len(prefix),
                         **({"instructions": str(instructions)[:2000]} if instructions else {}))
