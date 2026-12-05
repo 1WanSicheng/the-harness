@@ -1,0 +1,1960 @@
+"""Lossless legacy agent self-check (`doctor`), dual-equivalence `upgrade`, and byte-exact `rollback` (SSOT).
+
+Consumed by:
+- CLI (`harness agent doctor` / `harness agent upgrade --dry-run|--apply|--rollback <id> [--force]`)
+- `life__state` (`schema_health` read-only snapshot)
+- Desktop App startup / migration verification
+
+Guarantees (v2.1 Spec Section 5 & G7):
+1. Immutable pre-upgrade backup: Git tag `backup/pre-upgrade-<id>` + full SHA-256 file snapshot.
+2. Atomic staging & crash recovery: candidate nodes are staged & validated before live swap;
+   any mid-apply exception rolls back automatically so zero half-written state persists.
+3. 100% custom node preservation + plane conflict detection: never drops, renames, or silently
+   overwrites custom nodes or plane-name collisions.
+4. Dual-equivalence verification on real in-memory candidate `Tree`:
+   - Selector execution equivalence: static priority preservation + zero-side-effect dry-run
+     dispatch recorder verifying identical `(node, answer, count)` across colliding siblings.
+   - Context-assembly render byte-equivalence: real `candidate_tree.assemble_context(...)`
+     verified against `ExperienceStream.render_delta()` on both the identity's stream AND a
+     non-empty synthetic private+shared probe stream.
+5. Safe byte-for-byte `--rollback <backup_id>`:
+   - Cleans up upgrade-created sidecars (e.g. `.experience.lock`, new `experience-meta.json`).
+   - Detects any post-upgrade tree edits/additions (e.g. `c_later`), saves a pre-rollback
+     safety snapshot + Git tag first, and refuses to discard later edits unless `--force` is passed.
+"""
+from __future__ import annotations
+
+from copy import deepcopy
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import tempfile
+import time
+from typing import Any, Iterable
+
+from harness.sdk import atomic_write
+from .experience import ExperienceStream
+from .reactions import PRIVATE_CONTEXT_PROVIDERS, Tree
+from .tree_git import (
+    ACTION_BEFORE_REPLY_NODE,
+    COMMONS_ETIQUETTE_NODE,
+    CONVERSATIONAL_PRESENCE_NODE,
+    EXT_CALENDAR_NODES,
+    EXT_CHANNELS_NODES,
+    EXT_LEARNING_NODES,
+    EXT_PLAN_MODE_NODES,
+    NATURAL_VOICE_NODE,
+    RULE_AUTONOMOUS_NODES,
+    SEED_NODE_NAMES,
+    T_MIN_NODES,
+    TreeGitRepo,
+    _canonical_node_payload,
+    _node_filename,
+    _run_git,
+    load_nodes_from_dir,
+    tree_migration_lock,
+    write_node_file,
+)
+
+SCHEMA_VERSION = "4plane-v1"
+REQUIRED_PLANES: tuple[str, ...] = ("safety", "context_assembly", "dispatch", "self_maintenance")
+_UPGRADE_PENDING_NAME = ".upgrade-pending.json"
+_POST_UPGRADE_NAME = "post-upgrade.json"
+_BACKUP_VERIFY_GIT_TIMEOUT = 15.0
+_TRANSIENT_LOCK_FILENAMES: frozenset[str] = frozenset({
+    ".experience.lock",
+    ".upgrade.lock",
+    _UPGRADE_PENDING_NAME,
+})
+_STATE_SIDECAR_FILENAMES: tuple[str, ...] = (
+    "tree-stats.json",
+    "experience-meta.json",
+    "maintenance-state.json",
+)
+_SIDECAR_FILENAMES: tuple[str, ...] = (
+    *_STATE_SIDECAR_FILENAMES,
+    ".experience.lock",
+)
+
+# Canonical builtin context leaves whose parent moves from `root` to `context_assembly` on upgrade.
+_BUILTIN_CONTEXT_LEAVES: frozenset[str] = frozenset({
+    "base_context",
+    "wake_context",
+    "wake_calendar_context",
+    "plan_mode_context",
+    "shared_space_context",
+    "natural_voice",
+    "conversational_presence",
+    "action_before_reply",
+    "commons_etiquette",
+})
+
+# Canonical Plane 2 + Plane 4 nodes introduced by the 4-plane topology.
+_CANONICAL_ALL_BY_NAME: dict[str, dict[str, Any]] = {
+    n["name"]: _canonical_node_payload(n)
+    for group in (
+        T_MIN_NODES,
+        EXT_CHANNELS_NODES,
+        EXT_CALENDAR_NODES,
+        EXT_PLAN_MODE_NODES,
+        EXT_LEARNING_NODES,
+        RULE_AUTONOMOUS_NODES,
+        (NATURAL_VOICE_NODE, CONVERSATIONAL_PRESENCE_NODE, ACTION_BEFORE_REPLY_NODE, COMMONS_ETIQUETTE_NODE),
+    )
+    for n in group
+}
+
+_FOUR_PLANE_REQUIRED_NODES: tuple[str, ...] = (
+    "context_assembly",
+    "experience_context",
+    "shared_room_exp",
+    "private_exp",
+    "shadow_habits_ctx",
+    "self_maintenance",
+    "context_compaction",
+    "own_consolidation",
+    "experience_curation",
+    "memory_consolidation",
+    "tree_evolution",
+)
+
+_EXPERIENCE_PROVIDERS = frozenset({"action_ledger", "experience", "curated_experience_shared"})
+
+
+def _file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _collect_condition_facts(cond: Any, out: set[str]) -> None:
+    if not isinstance(cond, dict):
+        return
+    if "fact" in cond and isinstance(cond["fact"], str):
+        out.add(cond["fact"].strip())
+    for key in ("all", "any"):
+        sub = cond.get(key)
+        if isinstance(sub, list):
+            for child in sub:
+                _collect_condition_facts(child, out)
+    if isinstance(cond.get("not"), dict):
+        _collect_condition_facts(cond["not"], out)
+
+
+def _extract_probe_inputs(cond: Any, events_out: set[str], facts_out: dict[str, Any]) -> None:
+    """Extract concrete event kinds and satisfying fact values from a BT condition for
+    zero-side-effect dry-run dispatch equivalence verification."""
+    if not isinstance(cond, dict):
+        return
+    if "event" in cond:
+        ev = cond["event"]
+        if isinstance(ev, str) and ev and ev != "*":
+            events_out.add(ev)
+        elif isinstance(ev, list):
+            for item in ev:
+                if isinstance(item, str) and item and item != "*":
+                    events_out.add(item)
+    if "fact" in cond and isinstance(cond["fact"], str):
+        key = cond["fact"].strip()
+        if "is" in cond:
+            facts_out[key] = cond["is"]
+        elif "in" in cond and isinstance(cond["in"], list) and cond["in"]:
+            facts_out[key] = cond["in"][0]
+        elif "gte" in cond:
+            facts_out[key] = cond["gte"]
+        elif "above" in cond and isinstance(cond["above"], (int, float)):
+            facts_out[key] = cond["above"] + 1
+        elif "lte" in cond:
+            facts_out[key] = cond["lte"]
+        elif "below" in cond and isinstance(cond["below"], (int, float)):
+            facts_out[key] = cond["below"] - 1
+    for key in ("all", "any"):
+        sub = cond.get(key)
+        if isinstance(sub, list):
+            for child in sub:
+                _extract_probe_inputs(child, events_out, facts_out)
+
+
+def _known_trace_facts(identity_dir: Path) -> set[str]:
+    """Read objective fact keys observed in historical `decision-trace.jsonl` (if any)."""
+    trace_path = identity_dir / "decision-trace.jsonl"
+    if not trace_path.is_file():
+        return set()
+    facts: set[str] = set()
+    try:
+        for line in trace_path.read_text(encoding="utf-8", errors="replace").splitlines()[-500:]:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            f = row.get("facts")
+            if isinstance(f, dict):
+                facts.update(str(k) for k in f)
+    except OSError:
+        pass
+    return facts
+
+
+def _normalize_backup_rel(rel: str) -> str:
+    """Validate a backup relative POSIX path (forbids traversal, drive prefixes, and absolute paths)."""
+    if not isinstance(rel, str):
+        raise ValueError(f"invalid backup path entry: {rel!r}")
+    norm = rel.replace("\\", "/").strip()
+    if not norm or norm != rel or norm.startswith("/") or ":" in norm:
+        raise ValueError(f"unsafe backup path {rel!r}")
+    parts = norm.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        raise ValueError(f"unsafe backup path {rel!r}")
+    return norm
+
+
+def _backup_inventory_digest(meta: dict[str, Any]) -> str:
+    """Canonical SHA-256 digest over the immutable pre-upgrade backup inventory
+    (`backup_id`, `identity`, `schema_version`, `git_tag`, `pre_upgrade_head`, `files`, `absent_files`).
+
+    Invariant across post-upgrade metadata updates (`post_upgrade_*`, `created_sidecars`)
+    while changing whenever ANY backed-up file, hash, `absent_files` entry, `git_tag`, or
+    `pre_upgrade_head` is added, removed, or modified."""
+    files_raw = meta.get("files") if isinstance(meta.get("files"), dict) else {}
+    absent_raw = meta.get("absent_files") if isinstance(meta.get("absent_files"), list) else []
+    canonical = {
+        "backup_id": str(meta.get("backup_id") or ""),
+        "identity": str(meta.get("identity") or ""),
+        "schema_version": str(meta.get("schema_version") or ""),
+        "git_tag": meta.get("git_tag"),
+        "pre_upgrade_head": str(meta.get("pre_upgrade_head") or ""),
+        "files": {str(k): str(v) for k, v in sorted(files_raw.items())},
+        "absent_files": sorted(str(x) for x in absent_raw),
+    }
+    raw = json.dumps(canonical, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _write_manifest_with_digest(backup_dir: Path, manifest_payload: dict[str, Any]) -> str:
+    """Atomically write `manifest.json` and its companion `manifest.sha256` digest."""
+    manifest_path = backup_dir / "manifest.json"
+    atomic_write(
+        manifest_path,
+        json.dumps(manifest_payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+        private=True,
+    )
+    manifest_sha = _file_sha256(manifest_path)
+    atomic_write(
+        backup_dir / "manifest.sha256",
+        f"{manifest_sha}  manifest.json\n",
+        private=True,
+    )
+    return manifest_sha
+
+
+def _verify_backup_archive(
+    identity_dir: Path,
+    backup_dir: Path,
+    *,
+    expected_backup_id: str | None = None,
+    expected_git_tag: str | None = None,
+    git_timeout: float | None = None,
+    git_timeout_cache: list[str] | None = None,
+) -> tuple[dict[str, Any], dict[str, str]]:
+    """Single-source-of-truth (SSOT) read-only backup archive integrity verification consumed
+    identically by `doctor()`, `rollback()`, `_inspect_pending_upgrade_locked()`, and startup
+    `recover_pending_upgrade()`.
+
+    Enforces three fail-closed layers before any caller trusts or restores a backup:
+      1. `manifest.sha256` byte digest + bidirectional `backup_dir/files` <-> `manifest["files"]`
+         path equality (no extra, missing, or traversal files) + per-file SHA-256 verification.
+      2. Explicit rollback-scope accounting: every fixed state file in `_STATE_SIDECAR_FILENAMES`
+         (`tree-stats.json`, `experience-meta.json`, `maintenance-state.json`) MUST appear in
+         strictly one of `files` XOR `absent_files` (distinguishing never-existed from dropped),
+         and `tree/manifest.json` + at least one `tree/nodes/*.json` MUST be backed up.
+      3. External immutable Git anchor: `tree/.git` MUST be available (fail-closed when Git is
+         unavailable or times out after `git_timeout`s), `refs/tags/<git_tag>` MUST be an annotated
+         `tag` object whose body records matching `backup_id=`, `inventory_sha256=`, and
+         `manifest_sha256=`, pointing to `pre_upgrade_head`, and `git ls-tree` on that tag MUST
+         match the backed-up `tree/manifest.json` + `tree/nodes/*.json` set."""
+    if not backup_dir.is_dir():
+        raise ValueError(f"backup directory missing at {backup_dir}")
+    manifest_path = backup_dir / "manifest.json"
+    if not manifest_path.is_file():
+        raise ValueError(f"missing upgrade backup manifest at {manifest_path}")
+
+    digest_path = backup_dir / "manifest.sha256"
+    if not digest_path.is_file():
+        missing_materials = ["manifest.sha256"]
+        try:
+            legacy_meta = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if isinstance(legacy_meta, dict):
+                if not isinstance(legacy_meta.get("absent_files"), list):
+                    missing_materials.append("absent_files")
+                if not str(legacy_meta.get("pre_upgrade_head") or "").strip():
+                    missing_materials.append("pre_upgrade_head")
+                if not str(legacy_meta.get("git_tag") or "").strip():
+                    missing_materials.append("git_tag")
+        except Exception:
+            pass
+        raise ValueError(
+            f"missing backup manifest digest at {digest_path} "
+            f"(legacy/incomplete backup missing verification material: {', '.join(missing_materials)})"
+        )
+    try:
+        digest_raw = digest_path.read_text(encoding="utf-8").strip()
+    except OSError as exc:
+        raise ValueError(f"unreadable backup manifest digest at {digest_path}: {exc}") from exc
+    expected_manifest_sha = digest_raw.split()[0].lower() if digest_raw else ""
+    actual_manifest_sha = _file_sha256(manifest_path)
+    if not expected_manifest_sha or actual_manifest_sha != expected_manifest_sha:
+        raise ValueError(f"backup manifest.sha256 mismatch at {digest_path}")
+
+    try:
+        meta = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise ValueError(f"corrupt upgrade backup manifest at {manifest_path}: {exc}") from exc
+    if not isinstance(meta, dict):
+        raise ValueError(f"corrupt upgrade backup manifest at {manifest_path}: expected JSON object")
+
+    meta_bid = str(meta.get("backup_id") or "").strip()
+    if not meta_bid:
+        raise ValueError(f"backup manifest at {manifest_path} missing backup_id")
+    if expected_backup_id and meta_bid != expected_backup_id:
+        raise ValueError(
+            f"backup_id mismatch in {manifest_path}: expected {expected_backup_id!r}, got {meta_bid!r}"
+        )
+
+    files_raw = meta.get("files")
+    if not isinstance(files_raw, dict) or not files_raw:
+        raise ValueError(f"empty or invalid files map in upgrade backup manifest {manifest_path}")
+
+    files_map: dict[str, str] = {}
+    for rel, expected_sha in files_raw.items():
+        clean_rel = _normalize_backup_rel(rel)
+        if not isinstance(expected_sha, str) or len(expected_sha) != 64:
+            raise ValueError(f"invalid SHA-256 entry for {clean_rel!r} in {manifest_path}")
+        try:
+            int(expected_sha, 16)
+        except ValueError as exc:
+            raise ValueError(f"non-hex SHA-256 entry for {clean_rel!r} in {manifest_path}") from exc
+        files_map[clean_rel] = expected_sha.lower()
+
+    # Layer 1: Bidirectional files/ directory <-> manifest["files"] equality + per-file SHA-256.
+    files_root = backup_dir / "files"
+    if not files_root.is_dir():
+        raise ValueError(f"backup files directory missing at {files_root}")
+    files_root_resolved = files_root.resolve()
+    actual_rels = {
+        p.relative_to(files_root).as_posix()
+        for p in files_root.rglob("*")
+        if p.is_file()
+    }
+    expected_rels = set(files_map)
+    extra_in_dir = sorted(actual_rels - expected_rels)
+    missing_in_dir = sorted(expected_rels - actual_rels)
+    if extra_in_dir or missing_in_dir:
+        raise ValueError(
+            f"backup directory/manifest mismatch in {backup_dir} "
+            f"(extra_in_files_dir={extra_in_dir[:5]}, missing_in_files_dir={missing_in_dir[:5]})"
+        )
+    for rel, expected_sha in files_map.items():
+        src = files_root / rel
+        try:
+            src_resolved = src.resolve()
+            src_resolved.relative_to(files_root_resolved)
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"unsafe backup file path {rel!r} in {backup_dir}") from exc
+        if not src.is_file() or _file_sha256(src) != expected_sha:
+            raise ValueError(f"backup integrity check failed for {rel!r} in {backup_dir}")
+
+    # Layer 2: Explicit rollback-scope accounting (`files` XOR `absent_files`).
+    absent_raw = meta.get("absent_files")
+    if not isinstance(absent_raw, list):
+        raise ValueError(f"backup manifest at {manifest_path} missing required absent_files list")
+    absent_set: set[str] = set()
+    for item in absent_raw:
+        clean_abs = _normalize_backup_rel(item)
+        absent_set.add(clean_abs)
+    overlap = sorted(absent_set & expected_rels)
+    if overlap:
+        raise ValueError(f"backup manifest lists file(s) in both files and absent_files: {', '.join(overlap)}")
+    unaccounted = [
+        name for name in _STATE_SIDECAR_FILENAMES
+        if (name in files_map) == (name in absent_set)
+    ]
+    if unaccounted:
+        raise ValueError(
+            f"backup rollback scope incomplete for state file(s): {', '.join(unaccounted)}"
+        )
+    if "tree/manifest.json" not in files_map:
+        raise ValueError(f"backup manifest missing required tree/manifest.json in {backup_dir}")
+    backed_tree_rels = {
+        rel for rel in files_map
+        if rel == "tree/manifest.json" or rel.startswith("tree/nodes/")
+    }
+    if not any(rel.startswith("tree/nodes/") for rel in backed_tree_rels):
+        raise ValueError(f"backup manifest contains no tree/nodes/*.json files in {backup_dir}")
+
+    # Layer 3: External immutable annotated Git tag anchor & `git ls-tree` reconciliation (fail-closed).
+    git_tag = str(meta.get("git_tag") or "").strip()
+    if not git_tag:
+        raise ValueError(f"backup manifest at {manifest_path} missing required external git_tag anchor")
+    if expected_git_tag and git_tag != expected_git_tag:
+        raise ValueError(
+            f"backup git_tag mismatch: expected {expected_git_tag!r}, manifest has {git_tag!r}"
+        )
+    tree_dir = identity_dir / "tree"
+    git_repo = TreeGitRepo(tree_dir)
+    if not git_repo.is_repo():
+        raise ValueError(
+            f"tree git repository unavailable at {tree_dir}; cannot verify external backup anchor {git_tag!r}"
+        )
+    if git_timeout_cache:
+        raise ValueError(git_timeout_cache[0])
+
+    eff_git_timeout = _BACKUP_VERIFY_GIT_TIMEOUT if git_timeout is None else git_timeout
+
+    def _git_verify(*git_args: str):
+        proc = _run_git(tree_dir, *git_args, check=False, timeout=eff_git_timeout)
+        if proc.returncode == 124:
+            msg = f"git command timed out after {eff_git_timeout}s while verifying external backup anchor {git_tag!r}"
+            if git_timeout_cache is not None and not git_timeout_cache:
+                git_timeout_cache.append(msg)
+            raise ValueError(msg)
+        return proc
+
+    repo_check = _git_verify("rev-parse", "--is-inside-work-tree")
+    if repo_check.returncode != 0 or repo_check.stdout.strip() != "true":
+        raise ValueError(
+            f"tree git repository corrupted or unavailable at {tree_dir}; cannot verify external backup anchor {git_tag!r}"
+        )
+    tag_ref = f"refs/tags/{git_tag}"
+    type_proc = _git_verify("cat-file", "-t", tag_ref)
+    if type_proc.returncode != 0 or type_proc.stdout.strip() != "tag":
+        raise ValueError(
+            f"external backup git tag {git_tag!r} missing or not an annotated tag object"
+        )
+    cat_proc = _git_verify("cat-file", "tag", tag_ref)
+    if cat_proc.returncode != 0:
+        raise ValueError(f"failed to read annotated backup git tag {git_tag!r}")
+    tag_header, _, tag_body = cat_proc.stdout.partition("\n\n")
+    header_lines = set(tag_header.splitlines())
+    if f"tag {git_tag}" not in header_lines or "type commit" not in header_lines:
+        raise ValueError(f"malformed annotated backup git tag {git_tag!r}")
+    tag_kv: dict[str, str] = {}
+    for line in tag_body.splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            tag_kv[k.strip()] = v.strip()
+    if tag_kv.get("backup_id") != meta_bid:
+        raise ValueError(
+            f"external git tag {git_tag!r} backup_id mismatch "
+            f"(tag={tag_kv.get('backup_id')!r}, manifest={meta_bid!r})"
+        )
+    expected_inv_sha = _backup_inventory_digest(meta)
+    if tag_kv.get("inventory_sha256") != expected_inv_sha:
+        raise ValueError(
+            f"external git tag {git_tag!r} inventory_sha256 mismatch "
+            f"(backup manifest was modified or incomplete)"
+        )
+    if tag_kv.get("manifest_sha256") != actual_manifest_sha:
+        raise ValueError(
+            f"external git tag {git_tag!r} manifest_sha256 mismatch "
+            f"(backup manifest.json was modified or incomplete)"
+        )
+    tag_commit_proc = _git_verify("rev-parse", f"{tag_ref}^{{commit}}")
+    if tag_commit_proc.returncode != 0 or not tag_commit_proc.stdout.strip():
+        raise ValueError(f"failed to resolve commit for backup git tag {git_tag!r}")
+    tag_commit = tag_commit_proc.stdout.strip()
+    expected_pre_head = str(meta.get("pre_upgrade_head") or "").strip()
+    if not expected_pre_head or tag_commit != expected_pre_head:
+        raise ValueError(
+            f"external git tag {git_tag!r} commit mismatch "
+            f"(tag={tag_commit[:12]}, expected pre_upgrade_head={expected_pre_head[:12]})"
+        )
+
+    ls_proc = _git_verify("ls-tree", "-r", "--name-only", tag_ref)
+    if ls_proc.returncode != 0:
+        raise ValueError(f"failed to list tree files for backup git tag {git_tag!r}")
+    tracked_tree_rels = {
+        f"tree/{ln.strip()}"
+        for ln in ls_proc.stdout.splitlines()
+        if ln.strip() and (ln.strip() == "manifest.json" or ln.strip().startswith("nodes/"))
+    }
+    if not tracked_tree_rels or tracked_tree_rels != backed_tree_rels:
+        missing_from_backup = sorted(tracked_tree_rels - backed_tree_rels)
+        extra_in_backup = sorted(backed_tree_rels - tracked_tree_rels)
+        raise ValueError(
+            f"backup tree files disagree with git tag {git_tag!r} "
+            f"(missing_from_backup={missing_from_backup[:5]}, extra_in_backup={extra_in_backup[:5]})"
+        )
+
+    return meta, files_map
+
+
+def _backup_is_verified(
+    identity_dir: Path,
+    backup_dir: Path,
+    *,
+    expected_backup_id: str | None = None,
+    git_timeout_cache: list[str] | None = None,
+) -> bool:
+    """Read-only boolean wrapper over SSOT `_verify_backup_archive()`."""
+    try:
+        _verify_backup_archive(
+            identity_dir,
+            backup_dir,
+            expected_backup_id=expected_backup_id,
+            git_timeout_cache=git_timeout_cache,
+        )
+        return True
+    except (ValueError, RuntimeError, OSError):
+        return False
+
+
+def _list_backups(
+    identity_dir: Path,
+    *,
+    git_timeout_cache: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    broot = identity_dir / "backups"
+    if not broot.is_dir():
+        return []
+    out: list[dict[str, Any]] = []
+    for p in sorted(broot.iterdir(), key=lambda x: x.name):
+        if not p.is_dir() or not p.name.startswith("upgrade-"):
+            continue
+        mf = p / "manifest.json"
+        if not mf.is_file():
+            continue
+        try:
+            meta = json.loads(mf.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(meta, dict):
+            bid = str(meta.get("backup_id") or p.name[len("upgrade-"):])
+            verify_err: str | None = None
+            try:
+                _verify_backup_archive(
+                    identity_dir,
+                    p,
+                    expected_backup_id=bid,
+                    git_timeout_cache=git_timeout_cache,
+                )
+                verified = True
+            except (ValueError, RuntimeError, OSError) as exc:
+                verified = False
+                verify_err = str(exc)
+            row: dict[str, Any] = {
+                "backup_id": bid,
+                "created_at": meta.get("created_at"),
+                "git_tag": meta.get("git_tag"),
+                "file_count": len(meta.get("files") or {}),
+                "verified": verified,
+            }
+            if verify_err:
+                row["verification_error"] = verify_err
+            out.append(row)
+    return out
+
+
+def _format_utc_ts(ts: Any) -> str:
+    try:
+        val = float(ts)
+    except (TypeError, ValueError):
+        return "unknown time"
+    if val <= 0:
+        return "unknown time"
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(val))
+
+
+def pending_upgrade_remediation(
+    identity_dir: Path,
+    *,
+    identity_id: str | None = None,
+    backups: list[dict[str, Any]] | None = None,
+) -> list[str]:
+    """Build read-only remediation guidance for an interrupted/unrecoverable pending upgrade.
+    When a SHA-256-verified complete backup exists, guides restoring via `--rollback <id> --force`
+    with its UTC timestamp and `pre-rollback` safety-snapshot notice. When no verified backup
+    exists (e.g. legacy or damaged backups only), explains which verification material is missing,
+    advises copying the identity directory and verifying completeness on the copy before touching
+    the original, and NEVER recommends `--force` or bare-deleting `.upgrade-pending.json`."""
+    ident_name = str(identity_id or identity_dir.name)
+    all_backups = backups if backups is not None else _list_backups(identity_dir)
+    verified_rows = [b for b in all_backups if b.get("verified")]
+    unverified_rows = [b for b in all_backups if not b.get("verified")]
+    steps: list[str] = []
+    if verified_rows:
+        latest_row = verified_rows[-1]
+        latest = latest_row["backup_id"]
+        ts_label = _format_utc_ts(latest_row.get("created_at"))
+        steps.append(
+            f"Restore from verified complete backup {latest!r} (pre-upgrade snapshot from {ts_label}; "
+            f"rolls back to that pre-upgrade state and saves a pre-rollback safety snapshot under "
+            f"{identity_dir / 'backups'} before overwriting): "
+            f"the-harness agent upgrade --identity {ident_name} --rollback {latest} --force"
+        )
+    elif unverified_rows:
+        reasons = "; ".join(
+            f"{b['backup_id']}: {b.get('verification_error') or 'failed verification'}"
+            for b in unverified_rows
+        )
+        steps.append(
+            f"No verified complete backup archive was found under {identity_dir / 'backups'} "
+            f"(verified backups require a manifest.sha256 digest and an annotated Git tag anchor "
+            f"under refs/tags/backup/pre-upgrade-*; unverified backup(s): {reasons}). "
+            f"Do not run rollback against an unverified archive; if you need to restore from a "
+            f"legacy backup or pre-upgrade Git tag (git -C {identity_dir / 'tree'} tag -l 'backup/*') "
+            f"using the version that created it, first copy the entire identity directory "
+            f"({identity_dir}) and verify tree and state file completeness on the copy before "
+            f"modifying the original."
+        )
+    else:
+        steps.append(
+            f"No verified complete backup archive was found under {identity_dir / 'backups'} "
+            f"(verified backups require a manifest.sha256 digest and an annotated Git tag anchor "
+            f"under refs/tags/backup/pre-upgrade-*). "
+            f"Before attempting any manual restore or rollback from pre-upgrade Git tags "
+            f"(git -C {identity_dir / 'tree'} tag -l 'backup/*') or an external backup copy, first "
+            f"copy the entire identity directory ({identity_dir}) and verify tree and state file "
+            f"completeness on the copy before modifying the original."
+        )
+    steps.append(
+        "Keep .upgrade-pending.json intact until restoration from a verified complete backup "
+        "finishes so a partially migrated tree is never loaded."
+    )
+    return steps
+
+
+def _detect_plane_conflicts(nodes: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+    """Detect collisions where a pre-existing node shares a required 4-plane name with a
+    conflicting kind/action, or where a required plane node is disabled (Astra #1)."""
+    conflicts: list[dict[str, Any]] = []
+    for req_name in (*REQUIRED_PLANES, *_FOUR_PLANE_REQUIRED_NODES):
+        if req_name not in nodes or req_name not in _CANONICAL_ALL_BY_NAME:
+            continue
+        existing = nodes[req_name]
+        canonical = _CANONICAL_ALL_BY_NAME[req_name]
+        ex_kind = str(existing.get("kind") or "")
+        ca_kind = str(canonical.get("kind") or "")
+        if ex_kind != ca_kind:
+            conflicts.append({
+                "node": req_name,
+                "reason": "name_collision",
+                "existing_kind": ex_kind,
+                "expected_kind": ca_kind,
+            })
+            continue
+        if ca_kind == "leaf":
+            ex_do = existing.get("do") if isinstance(existing.get("do"), dict) else {}
+            ca_do = canonical.get("do") if isinstance(canonical.get("do"), dict) else {}
+            if "skill" in ca_do and ex_do.get("skill") != ca_do.get("skill"):
+                conflicts.append({
+                    "node": req_name,
+                    "reason": "name_collision",
+                    "existing_do": ex_do,
+                    "expected_do": ca_do,
+                })
+                continue
+            if "inject" in ca_do and "inject" not in ex_do:
+                conflicts.append({
+                    "node": req_name,
+                    "reason": "name_collision",
+                    "existing_do": ex_do,
+                    "expected_do": ca_do,
+                })
+                continue
+        if not existing.get("enabled", True):
+            conflicts.append({
+                "node": req_name,
+                "reason": "disabled_plane_node",
+            })
+    return conflicts
+
+
+def _build_candidate_tree(base_tree: Tree, nodes: dict[str, dict[str, Any]]) -> Tree:
+    """Construct a real in-memory candidate `Tree` over `nodes` (zero disk/Git writes)."""
+    cand = base_tree.clone_memory()
+    cand._mem_nodes = {k: _canonical_node_payload(v) for k, v in nodes.items()}
+    cand._reload_from_disk()
+    return cand
+
+
+def _analyze_selector_customs(
+    nodes: dict[str, dict[str, Any]],
+    identity_dir: Path,
+) -> tuple[list[str], list[dict[str, Any]]]:
+    """Identify custom nodes and flag any custom Selector children lacking historical trace
+    fact coverage so upgrade preserves them strictly in place (`pending_review`)."""
+    custom_names = sorted(n for n in nodes if n not in SEED_NODE_NAMES)
+    trace_facts = _known_trace_facts(identity_dir)
+    ambiguous: list[dict[str, Any]] = []
+    for cname in custom_names:
+        node = nodes[cname]
+        parent_name = node.get("parent")
+        parent = nodes.get(parent_name) if parent_name else None
+        if parent is not None and parent.get("kind") == "selector":
+            needed_facts: set[str] = set()
+            _collect_condition_facts(node.get("when"), needed_facts)
+            missing_facts = sorted(f for f in needed_facts if f not in trace_facts)
+            if missing_facts or not trace_facts:
+                ambiguous.append({
+                    "node": cname,
+                    "parent": parent_name,
+                    "order": float(node.get("order") or 100.0),
+                    "missing_trace_facts": missing_facts,
+                    "action": "keep_in_place_pending_review",
+                })
+    return custom_names, ambiguous
+
+
+def _record_dry_run_dispatch(tree: Tree, view: dict[str, Any]) -> list[tuple[str, str]]:
+    """Zero-side-effect dry-run dispatch recorder: runs real `tree.judge_tick(view, record_use=False)`
+    and captures the exact ordered execution sequence `[(node_name, canonical_answer_json), ...]`
+    without aggregating counts, so `[A, B, A]` and `[A, A, B]` are strictly distinguished (Astra #3)."""
+    res = tree.judge_tick(view, record_use=False)
+    return [
+        (
+            str(item.get("node") or ""),
+            json.dumps(item.get("answer") or {}, sort_keys=True, ensure_ascii=False),
+        )
+        for item in res.taken
+    ]
+
+
+def _check_selector_equivalence(
+    before_nodes: dict[str, dict[str, Any]],
+    after_nodes: dict[str, dict[str, Any]],
+    *,
+    before_tree: Tree | None = None,
+    after_tree: Tree | None = None,
+) -> tuple[bool, list[str]]:
+    """Verify every pre-existing `Selector` preserves exact child membership & priority order
+    AND run a real zero-side-effect dry-run dispatch recorder over `before_tree` vs `after_tree`
+    to confirm identical first-action name, args, order, and count on colliding probes (G7 / Astra #3)."""
+    issues: list[str] = []
+    for sname, snode in before_nodes.items():
+        if snode.get("kind") != "selector":
+            continue
+        if sname not in after_nodes or after_nodes[sname].get("kind") != "selector":
+            issues.append(f"selector {sname!r} missing or kind changed")
+            continue
+        if after_nodes[sname].get("when") != snode.get("when"):
+            issues.append(f"selector {sname!r} parent guard changed")
+        before_kids = sorted(
+            (n for n in before_nodes.values() if n.get("parent") == sname),
+            key=lambda n: (float(n.get("order") or 100.0), str(n["name"])),
+        )
+        before_names = [n["name"] for n in before_kids]
+        after_kids = sorted(
+            (n for n in after_nodes.values() if n.get("parent") == sname and n["name"] in before_nodes),
+            key=lambda n: (float(n.get("order") or 100.0), str(n["name"])),
+        )
+        after_names = [n["name"] for n in after_kids]
+        if before_names != after_names:
+            issues.append(f"selector {sname!r} child order changed: {before_names} -> {after_names}")
+        for cname in before_names:
+            if after_nodes[cname].get("when") != before_nodes[cname].get("when"):
+                issues.append(f"selector child {cname!r} condition changed")
+            if after_nodes[cname].get("do") != before_nodes[cname].get("do"):
+                issues.append(f"selector child {cname!r} action changed")
+
+    # Real dry-run full-tree dispatch comparison across synthesized colliding probes (Astra #3).
+    if before_tree is not None and after_tree is not None:
+        base_facts: dict[str, Any] = {
+            "asleep": False,
+            "paused": False,
+            "busy": False,
+            "chat_busy": False,
+            "place_thread_busy": False,
+            "proactive_mode": "on",
+            "pace_ok": True,
+            "learning_mode": "on",
+            "chat_others": False,
+            "has_pending_work": False,
+            "owner_active": False,
+            "desktop_input_active": False,
+        }
+        probe_events: set[str] = {"owner.message", "intention.due", "skill.escalated"}
+        probe_facts = dict(base_facts)
+        for node in before_nodes.values():
+            _extract_probe_inputs(node.get("when"), probe_events, probe_facts)
+        now_ts = time.time()
+        for ev_kind in sorted(probe_events):
+            view = {
+                "event": {"kind": ev_kind, "scope": "world", "data": {}, "addressed": False},
+                "facts": dict(probe_facts),
+                "now": now_ts,
+            }
+            rec_before = _record_dry_run_dispatch(before_tree, view)
+            rec_after = _record_dry_run_dispatch(after_tree, view)
+            if rec_before != rec_after:
+                issues.append(
+                    f"dry-run dispatch mismatch on event={ev_kind!r}: before={rec_before} after={rec_after}"
+                )
+
+    return len(issues) == 0, issues
+
+
+def _candidate_experience_providers(after_tree: Tree, *, is_shared: bool) -> set[str]:
+    """Evaluate active experience providers using the REAL candidate `Tree.assemble_context(...)`."""
+    view = {
+        "action": {"name": "respond", "verb": "respond", "job_kind": "owner"},
+        "facts": {
+            "chat_others": bool(is_shared),
+            "chat_mode": "auto",
+            "chat_trust": "local_commons" if is_shared else "private",
+        },
+        "now": time.time(),
+    }
+    assembled = after_tree.assemble_context(view, record_use=False)
+    provs = {p for p in (assembled.get("providers") or ()) if p in _EXPERIENCE_PROVIDERS}
+    if is_shared:
+        provs -= set(PRIVATE_CONTEXT_PROVIDERS)
+    return provs
+
+
+def _check_render_parity(identity, after_tree: Tree) -> tuple[bool, list[str]]:
+    """Verify byte-for-byte rendering parity between `ExperienceStream.render_delta()` and
+    REAL `after_tree.assemble_context()` providers on BOTH the identity's persisted stream AND
+    a non-empty synthetic private+shared probe stream (G7 / Astra #1)."""
+    issues: list[str] = []
+    priv_provs = _candidate_experience_providers(after_tree, is_shared=False)
+    shared_provs = _candidate_experience_providers(after_tree, is_shared=True)
+
+    # 1. Parity against identity's real persisted experience stream (if non-empty or empty).
+    stream = ExperienceStream(identity.directory)
+    for chat_id, trust, provs in (
+        ("main", "private_owner", priv_provs),
+        ("place-commons-room-lounge", "local_commons", shared_provs),
+    ):
+        old_block, old_seq = stream.render_delta(for_chat=chat_id, target_trust=trust, after_seq=0)
+        new_block, new_seq = stream.render_for_providers(
+            for_chat=chat_id, target_trust=trust, providers=provs, after_seq=0
+        )
+        if old_block != new_block or old_seq != new_seq:
+            issues.append(
+                f"render parity mismatch for {chat_id} ({trust}): "
+                f"len(old)={len(old_block)} seq={old_seq} vs len(new)={len(new_block)} seq={new_seq}"
+            )
+
+    # 2. Non-empty synthetic probe stream (guards against vacuous empty-stream parity!).
+    with tempfile.TemporaryDirectory(prefix="harness-mig-parity-") as probe_dir:
+        probe = ExperienceStream(Path(probe_dir))
+        probe.append(
+            chat="place-probe-priv", place="project:probe", trust="private_owner",
+            speaker="owner", speaker_role="owner", text="MIGPROBE_PRIV private detail",
+        )
+        probe.append(
+            chat="place-commons-room-dev", place="#dev", trust="local_commons",
+            speaker="peer:opus", speaker_role="peer", text="MIGPROBE_PUB shared detail",
+        )
+        for chat_id, trust, provs in (
+            ("main", "private_owner", priv_provs),
+            ("place-commons-room-lounge", "local_commons", shared_provs),
+        ):
+            old_b, old_s = probe.render_delta(for_chat=chat_id, target_trust=trust, after_seq=0)
+            new_b, new_s = probe.render_for_providers(
+                for_chat=chat_id, target_trust=trust, providers=provs, after_seq=0
+            )
+            if old_b != new_b or old_s != new_s:
+                issues.append(f"non-empty probe parity mismatch for {chat_id} ({trust})")
+            if trust == "private_owner" and ("MIGPROBE_PRIV" not in new_b or "MIGPROBE_PUB" not in new_b):
+                issues.append("private probe missing expected private/public markers")
+            if trust == "local_commons" and ("MIGPROBE_PUB" not in new_b or "MIGPROBE_PRIV" in new_b):
+                issues.append("shared room probe failed bidirectional I8 exposure gate")
+
+    return len(issues) == 0, issues
+
+
+def doctor(identity) -> dict[str, Any]:
+    """Strictly read-only self-check of an identity's Behavior Tree & state schema health (SSOT).
+
+    Holds `tree_migration_lock` across pending-marker inspection and tree load so a concurrent
+    `upgrade()` can never race `doctor()`. Never mutates `.upgrade-pending.json` or any tree file;
+    when an interrupted/corrupt pending upgrade is detected, returns structured diagnostics with
+    `status='upgrade_interrupted'`, `ok=False`, and verified-backup recovery guidance (M3)."""
+    pending_path = identity.directory / _UPGRADE_PENDING_NAME
+    pending_upgrade = False
+    pending_recoverable = False
+    pending_backup_id: str | None = None
+    pending_err: str | None = None
+    load_err: str | None = None
+
+    git_timeout_cache: list[str] = []
+    with tree_migration_lock(identity.directory):
+        if pending_path.is_file():
+            pending_upgrade = True
+            try:
+                info = _inspect_pending_upgrade_locked(
+                    identity.directory,
+                    git_timeout_cache=git_timeout_cache,
+                )
+                if info is not None:
+                    pending_recoverable = True
+                    pending_backup_id = str(info[0].get("backup_id") or info[2].get("backup_id") or "")
+            except RuntimeError as exc:
+                pending_err = str(exc)
+
+        tree_dir = identity.directory / "tree"
+        manifest: dict[str, Any] = {"format": 0, "root": "root"}
+        nodes: dict[str, dict[str, Any]] = {}
+        if tree_dir.is_dir():
+            try:
+                manifest, nodes = load_nodes_from_dir(tree_dir)
+            except Exception as exc:
+                load_err = str(exc)
+        git_repo = TreeGitRepo(tree_dir)
+        if not tree_dir.is_dir():
+            git_status = {"git": False, "clean": True, "dirty": []}
+        elif git_timeout_cache:
+            git_status = {
+                "git": True,
+                "branch": "",
+                "head": "",
+                "clean": False,
+                "dirty": [],
+                "error": git_timeout_cache[0],
+                "timed_out": True,
+            }
+        else:
+            git_status = git_repo.status(timeout=_BACKUP_VERIFY_GIT_TIMEOUT)
+            if git_status.get("timed_out"):
+                git_timeout_cache.append(str(git_status.get("error") or "git status timed out"))
+        backups = _list_backups(identity.directory, git_timeout_cache=git_timeout_cache)
+        exp_epoch = ExperienceStream(identity.directory).epoch()
+
+    planes = {p: (p in nodes) for p in REQUIRED_PLANES}
+    missing_planes = [p for p in REQUIRED_PLANES if p not in nodes]
+    missing_nodes = [n for n in _FOUR_PLANE_REQUIRED_NODES if n not in nodes]
+    misplaced_context = sorted(
+        name for name in _BUILTIN_CONTEXT_LEAVES
+        if name in nodes and nodes[name].get("parent") == "root"
+    )
+    plane_conflicts = _detect_plane_conflicts(nodes)
+    custom_names, ambiguous_selectors = _analyze_selector_customs(nodes, identity.directory)
+    legacy_learning = sorted(n for n in ("learning_evolution", "dreaming", "quiet_review") if n in nodes)
+
+    issues: list[str] = []
+    if pending_upgrade:
+        if pending_err:
+            issues.append(f"Interrupted upgrade cannot be auto-recovered: {pending_err}")
+        else:
+            issues.append(
+                f"Interrupted upgrade marker present (recoverable backup {pending_backup_id!r}); "
+                "tree was not modified by read-only doctor"
+            )
+    if load_err:
+        issues.append(f"Failed to parse tree files: {load_err}")
+    if not tree_dir.is_dir() or not nodes:
+        issues.append("Behavior Tree directory not initialized")
+    if missing_planes:
+        issues.append("Missing plane(s): " + ", ".join(missing_planes))
+    if missing_nodes:
+        issues.append("Missing 4-plane node(s): " + ", ".join(missing_nodes))
+    if misplaced_context:
+        issues.append("Builtin context leaf(ves) still directly under root: " + ", ".join(misplaced_context))
+    for conf in plane_conflicts:
+        issues.append(f"Plane conflict on {conf['node']!r}: {conf['reason']}")
+    if git_status.get("timed_out") or git_timeout_cache:
+        issues.append(str(git_status.get("error") or git_timeout_cache[0]))
+    elif not git_status.get("clean", True):
+        issues.append("Behavior Tree git worktree has uncommitted changes")
+
+    has_name_collision = any(c.get("reason") == "name_collision" for c in plane_conflicts)
+    git_timed_out = bool(git_status.get("timed_out") or git_timeout_cache)
+    if pending_upgrade:
+        status = "upgrade_interrupted"
+    elif git_timed_out or not nodes or not git_status.get("clean", True) or has_name_collision or load_err:
+        status = "needs_attention"
+    elif missing_planes or missing_nodes or misplaced_context:
+        status = "upgrade_available"
+    else:
+        status = "current"
+
+    verified_backups = [b["backup_id"] for b in backups if b.get("verified")]
+    remediation = (
+        pending_upgrade_remediation(identity.directory, identity_id=identity.id, backups=backups)
+        if pending_upgrade
+        else []
+    )
+
+    return {
+        "ok": (not pending_upgrade) and (not git_timed_out),
+        "identity": identity.id,
+        "schema_version": SCHEMA_VERSION,
+        "status": status,
+        "tree_format": int(manifest.get("format") or 0),
+        "git_enabled": bool(git_status.get("git")),
+        "git_clean": bool(git_status.get("clean", True)),
+        "git_branch": git_status.get("branch", "main"),
+        "planes": planes,
+        "missing_planes": missing_planes,
+        "missing_nodes": missing_nodes,
+        "misplaced_context_nodes": misplaced_context,
+        "plane_conflicts": plane_conflicts,
+        "legacy_learning_nodes": legacy_learning,
+        "custom_node_count": len(custom_names),
+        "custom_nodes": custom_names,
+        "ambiguous_selector_nodes": ambiguous_selectors,
+        "experience_epoch": exp_epoch,
+        "backups": backups,
+        "verified_backups": verified_backups,
+        "pending_upgrade": pending_upgrade,
+        **({"pending_recoverable": pending_recoverable} if pending_upgrade else {}),
+        **({"pending_marker": str(pending_path)} if pending_upgrade else {}),
+        **({"pending_backup_id": pending_backup_id} if pending_backup_id else {}),
+        **({"pending_upgrade_error": pending_err} if pending_err else {}),
+        **({"remediation": remediation} if remediation else {}),
+        "issues": issues,
+    }
+
+
+def _plan_upgrade_nodes(
+    before_nodes: dict[str, dict[str, Any]],
+) -> tuple[dict[str, dict[str, Any]], list[str], list[str]]:
+    """Compute upgraded node map purely in memory, preserving 100% of custom nodes and
+    existing Selector sibling priority."""
+    after = {k: deepcopy(v) for k, v in before_nodes.items()}
+    added: list[str] = []
+    moved: list[str] = []
+
+    for req_name in _FOUR_PLANE_REQUIRED_NODES:
+        if req_name not in after and req_name in _CANONICAL_ALL_BY_NAME:
+            after[req_name] = deepcopy(_CANONICAL_ALL_BY_NAME[req_name])
+            added.append(req_name)
+
+    if "context_assembly" in after:
+        for ctx_name in sorted(_BUILTIN_CONTEXT_LEAVES):
+            if ctx_name in after and after[ctx_name].get("parent") == "root":
+                after[ctx_name]["parent"] = "context_assembly"
+                moved.append(ctx_name)
+
+    return after, added, moved
+
+
+def _snapshot_tree_node_hashes(identity_dir: Path) -> dict[str, str]:
+    nodes_dir = identity_dir / "tree" / "nodes"
+    if not nodes_dir.is_dir():
+        return {}
+    return {
+        p.relative_to(identity_dir).as_posix(): _file_sha256(p)
+        for p in sorted(nodes_dir.glob("*.json"))
+    }
+
+
+def _is_windows_junction(path: Path) -> bool:
+    """Return True if `path` is a Windows directory junction / reparse point (without following it)."""
+    if os.name != "nt":
+        return False
+    isj = getattr(os.path, "isjunction", None)
+    if callable(isj):
+        try:
+            return bool(isj(path))
+        except OSError:
+            return False
+    try:
+        st = os.lstat(path)
+        return bool(
+            getattr(st, "st_file_attributes", 0)
+            & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+        )
+    except OSError:
+        return False
+
+
+def _assert_confined_ancestors(
+    identity_root: Path,
+    identity_dir: Path,
+    rel: str,
+    *,
+    check_self: bool = False,
+) -> None:
+    """Verify every existing directory component from `identity_dir` down to `rel`'s parent
+    (and `rel` itself when `check_self=True`) is neither a symlink nor a Windows directory
+    junction, and resolves strictly within `identity_root` (Z4b / Astra seq 879)."""
+    clean_rel = _normalize_backup_rel(rel)
+    parts = Path(clean_rel).parts
+    walk_parts = parts if check_self else parts[:-1]
+    cur = identity_dir
+    for part in walk_parts:
+        cur = cur / part
+        if os.path.islink(cur) or _is_windows_junction(cur):
+            raise RuntimeError(
+                "refusing to traverse symlink/junction inside identity directory: "
+                f"{cur.relative_to(identity_dir).as_posix()!r}"
+            )
+        if cur.exists():
+            try:
+                resolved = cur.resolve(strict=False)
+            except OSError as exc:
+                raise RuntimeError(
+                    f"cannot resolve path inside identity directory: {clean_rel!r}: {exc}"
+                ) from exc
+            if not resolved.is_relative_to(identity_root):
+                raise RuntimeError(f"refusing to operate outside identity directory: {clean_rel!r}")
+    check_target = (identity_dir / clean_rel) if check_self else (identity_dir / clean_rel).parent
+    try:
+        resolved_target = check_target.resolve(strict=False)
+    except OSError as exc:
+        raise RuntimeError(f"cannot resolve target parent for {clean_rel!r}: {exc}") from exc
+    if not resolved_target.is_relative_to(identity_root):
+        raise RuntimeError(f"refusing to operate outside identity directory: {clean_rel!r}")
+
+
+_IMMUTABLE_GIT_OBJECT_RE = re.compile(
+    r"objects/[0-9a-f]{2}/(?:[0-9a-f]{38}|[0-9a-f]{62})"
+    r"|objects/pack/pack-(?:[0-9a-f]{40}|[0-9a-f]{64})\.(?:pack|idx|rev|bitmap)"
+)
+_HARDLINK_COMPAT_GIT_INFO_RELS = frozenset({
+    "objects/info/packs",
+    "objects/info/commit-graph",
+})
+_FORBIDDEN_NON_SELF_CONTAINED_GIT_RELS = (
+    "commondir",
+    "objects/info/alternates",
+    "objects/info/http-alternates",
+)
+
+
+def _is_hardlink_allowed_git_rel(rel_in_git: str) -> bool:
+    """Return True ONLY for Git's strictly immutable object/pack files (exact SHA-1/SHA-256 hex
+    lengths) and the two exact `git clone --local` hardlinked info files (`objects/info/packs`,
+    `objects/info/commit-graph`) that Git replaces via lockfile+rename (Option A / W4)."""
+    return rel_in_git in _HARDLINK_COMPAT_GIT_INFO_RELS or bool(
+        _IMMUTABLE_GIT_OBJECT_RE.fullmatch(rel_in_git)
+    )
+
+
+def _assert_subtree_no_links(identity_root: Path, identity_dir: Path, root_dir: Path) -> None:
+    """Fail closed if any descendant directory or file under `root_dir` (`tree/.git`) is a symlink,
+    Windows directory junction, resolves outside `identity_root`, or is a hardlinked regular file
+    (`st_nlink > 1`) outside `_is_hardlink_allowed_git_rel` (W1-W4)."""
+    stack = [root_dir]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                entries = list(it)
+        except OSError as exc:
+            raise RuntimeError(
+                f"cannot inspect {cur.relative_to(identity_dir).as_posix()!r}: {exc}"
+            ) from exc
+        for entry in entries:
+            p = Path(entry.path)
+            if os.path.islink(p) or _is_windows_junction(p):
+                raise RuntimeError(
+                    "refusing to traverse symlink/junction inside identity directory: "
+                    f"{p.relative_to(identity_dir).as_posix()!r}"
+                )
+            try:
+                resolved = p.resolve(strict=False)
+            except OSError as exc:
+                raise RuntimeError(
+                    f"cannot resolve path inside identity directory: {p.relative_to(identity_dir).as_posix()!r}: {exc}"
+                ) from exc
+            if not resolved.is_relative_to(identity_root):
+                raise RuntimeError(
+                    f"refusing to operate outside identity directory: {p.relative_to(identity_dir).as_posix()!r}"
+                )
+            if entry.is_dir(follow_symlinks=False):
+                stack.append(p)
+            elif entry.is_file(follow_symlinks=False):
+                try:
+                    st = os.lstat(p)
+                except OSError as exc:
+                    raise RuntimeError(
+                        f"cannot stat {p.relative_to(identity_dir).as_posix()!r}: {exc}"
+                    ) from exc
+                if st.st_nlink > 1:
+                    rel_in_root = p.relative_to(root_dir).as_posix()
+                    if not _is_hardlink_allowed_git_rel(rel_in_root):
+                        raise RuntimeError(
+                            "refusing hardlinked mutable git file inside identity directory: "
+                            f"{p.relative_to(identity_dir).as_posix()!r} (st_nlink={st.st_nlink})"
+                        )
+
+
+def _assert_worktree_confined(identity_dir: Path, files_map: dict[str, str]) -> Path:
+    """Verify `tree`, `tree/.git` (including internal git directories/files), `tree/nodes`,
+    `backups`, and every target ancestor in `files_map` are confined strictly inside
+    `identity_dir` with zero symlink/junction/gitfile/non-self-contained escapes.
+    Must run BEFORE any disk-writing Git operation (`reset`, `create_tag`, `commit_all`),
+    pre-rollback snapshot creation, or `mkdir` (Z4b / Z4j / Z5 / W1-W5)."""
+    identity_root = identity_dir.resolve()
+    for dir_rel in ("tree", "tree/.git", "tree/nodes", "backups"):
+        _assert_confined_ancestors(identity_root, identity_dir, dir_rel, check_self=True)
+    git_dir = identity_dir / "tree" / ".git"
+    if git_dir.exists():
+        if not git_dir.is_dir():
+            raise RuntimeError("refusing to use non-directory gitfile at 'tree/.git'")
+        for forbidden_rel in _FORBIDDEN_NON_SELF_CONTAINED_GIT_RELS:
+            fp = git_dir / forbidden_rel
+            if fp.exists() or os.path.islink(fp) or _is_windows_junction(fp):
+                raise RuntimeError(
+                    f"refusing non-self-contained git repository with 'tree/.git/{forbidden_rel}'; "
+                    "migration requires a self-contained tree/.git directory"
+                )
+        _assert_subtree_no_links(identity_root, identity_dir, git_dir)
+    for rel in files_map:
+        _assert_confined_ancestors(identity_root, identity_dir, rel, check_self=False)
+    return identity_root
+
+
+def _remove_confined_entry(identity_root: Path, target: Path) -> None:
+    """Remove a single rollback-scoped entry inside `identity_root` without ever following
+    symlinks or Windows directory junctions into targets outside `identity_root` (Z2/Z3)."""
+    try:
+        parent_resolved = target.parent.resolve(strict=False)
+    except OSError:
+        return
+    if not parent_resolved.is_relative_to(identity_root):
+        return
+    if os.path.islink(target):
+        try:
+            os.unlink(target)
+        except OSError:
+            pass
+        return
+    if _is_windows_junction(target):
+        try:
+            os.rmdir(target)
+        except OSError:
+            pass
+        return
+    try:
+        resolved = target.resolve(strict=False)
+    except OSError:
+        return
+    if not resolved.is_relative_to(identity_root):
+        return
+    if target.is_file():
+        try:
+            target.unlink()
+        except OSError:
+            pass
+
+
+def _snapshot_rollback_target_hashes(
+    identity_dir: Path,
+    *,
+    extra_rels: Iterable[str] = (),
+) -> dict[str, str]:
+    """Snapshot SHA-256 hashes of every rollback-scoped file under `identity_dir`:
+    `tree/manifest.json`, all `tree/nodes/*.json`, all state sidecars (`tree-stats.json`,
+    `experience-meta.json`, `maintenance-state.json`), plus any non-lock files in `extra_rels`."""
+    hashes: dict[str, str] = {}
+    tree_dir = identity_dir / "tree"
+    manifest_p = tree_dir / "manifest.json"
+    if manifest_p.is_file() and not os.path.islink(manifest_p):
+        hashes["tree/manifest.json"] = _file_sha256(manifest_p)
+    hashes.update(_snapshot_tree_node_hashes(identity_dir))
+    candidate_rels = set(_STATE_SIDECAR_FILENAMES)
+    for rel in extra_rels:
+        clean = str(rel or "").strip().replace("\\", "/")
+        if clean and clean not in _TRANSIENT_LOCK_FILENAMES and not clean.startswith("tree/nodes/"):
+            candidate_rels.add(clean)
+    for rel in sorted(candidate_rels):
+        p = identity_dir / rel
+        if os.path.islink(p) or _is_windows_junction(p):
+            hashes[rel] = "<reparse-point>"
+        elif p.is_file():
+            hashes[rel] = _file_sha256(p)
+    return hashes
+
+
+def _inspect_pending_upgrade_locked(
+    identity_dir: Path,
+    *,
+    git_timeout_cache: list[str] | None = None,
+) -> tuple[dict[str, Any], Path, dict[str, Any], dict[str, str]] | None:
+    """Read-only validation of `.upgrade-pending.json` and its backup archive (caller MUST hold
+    `tree_migration_lock(identity_dir)`).
+
+    - Returns `None` if `.upgrade-pending.json` does not exist.
+    - Never mutates `.upgrade-pending.json` or any tree file.
+    - Raises `RuntimeError` with verified-backup recovery guidance when the marker, backup dir,
+      manifest, or any backed-up file fails validation."""
+    pending_path = identity_dir / _UPGRADE_PENDING_NAME
+    if not pending_path.is_file():
+        return None
+    hint = (
+        f"run `the-harness agent doctor --identity {identity_dir.name}` and restore from a "
+        "SHA-256-verified complete backup (`--rollback <BACKUP_ID> --force`); keep the marker intact until restored"
+    )
+    try:
+        marker = json.loads(pending_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise RuntimeError(
+            f"corrupt pending upgrade marker at {pending_path}: {exc}; {hint}"
+        ) from exc
+    if not isinstance(marker, dict):
+        raise RuntimeError(
+            f"corrupt pending upgrade marker at {pending_path}: expected JSON object; {hint}"
+        )
+    backup_id = str(marker.get("backup_id") or "").strip()
+    backup_dir_raw = str(marker.get("backup_dir") or "").strip()
+    if not backup_id and not backup_dir_raw:
+        raise RuntimeError(
+            f"corrupt pending upgrade marker at {pending_path}: missing backup_id and backup_dir; {hint}"
+        )
+    backup_dir = Path(backup_dir_raw) if backup_dir_raw else (identity_dir / "backups" / f"upgrade-{backup_id}")
+    marker_git_tag = str(marker.get("git_tag") or "").strip() or None
+    try:
+        meta, files_map = _verify_backup_archive(
+            identity_dir,
+            backup_dir,
+            expected_backup_id=backup_id or None,
+            expected_git_tag=marker_git_tag,
+            git_timeout_cache=git_timeout_cache,
+        )
+    except ValueError as exc:
+        raise RuntimeError(f"{exc}; {hint}") from exc
+    return marker, backup_dir, meta, files_map
+
+
+def _recover_pending_upgrade_locked(identity_dir: Path) -> dict[str, Any] | None:
+    """Fail-closed crash recovery (caller MUST hold `tree_migration_lock(identity_dir)`).
+
+    - If `.upgrade-pending.json` does not exist, returns `None` immediately.
+    - If `.upgrade-pending.json` is unreadable/corrupt, or its backup directory / `manifest.json`
+      / `files` map is missing or corrupt, or any backed-up file fails SHA-256 verification:
+      PRESERVES `.upgrade-pending.json` on disk and raises `RuntimeError` so callers never
+      silently load a potentially torn tree (Astra seq 771 #2).
+    - Only unlinks `.upgrade-pending.json` AFTER Git reset + full SHA-256-verified file restore
+      and `git update-index` all succeed."""
+    inspected = _inspect_pending_upgrade_locked(identity_dir)
+    if inspected is None:
+        return None
+    marker, backup_dir, meta, files_map = inspected
+    pending_path = identity_dir / _UPGRADE_PENDING_NAME
+    backup_id = str(marker.get("backup_id") or "").strip()
+
+    tree_dir = identity_dir / "tree"
+    git_repo = TreeGitRepo(tree_dir)
+    git_tag = marker.get("git_tag") or meta.get("git_tag")
+    # Z4b / Z4j: verify worktree & all restore ancestors are confined BEFORE any writing Git op or mkdir.
+    _assert_worktree_confined(identity_dir, files_map)
+    # Never depend on `post-upgrade.json` during crash recovery: cleanup is strictly bounded to
+    # Git-tag-anchored `manifest["absent_files"]` intersected with `_STATE_SIDECAR_FILENAMES`.
+    created_sidecars = sorted(set(meta.get("absent_files") or ()) & set(_STATE_SIDECAR_FILENAMES))
+    if git_tag and git_repo.is_repo():
+        git_repo.reset(git_tag)
+    restored_files = _restore_files_from_backup(
+        identity_dir,
+        backup_dir,
+        files_map,
+        created_sidecars=created_sidecars,
+        remove_pending=False,
+    )
+    if git_repo.is_repo():
+        _refresh_tree_git_index(tree_dir)
+    pending_path.unlink()
+    return {
+        "recovered": True,
+        "backup_id": backup_id or str(meta.get("backup_id") or ""),
+        "git_tag": git_tag,
+        "restored_files": sorted(restored_files),
+        "crashed_pid": marker.get("pid"),
+    }
+
+
+def recover_pending_upgrade(identity_or_dir) -> dict[str, Any] | None:
+    """Crash-safe, fail-closed transaction recovery coordinated with `upgrade()`, `rollback()`,
+    `doctor()`, and `Tree` loads via persistent external `tree_migration_lock`."""
+    identity_dir = identity_or_dir.directory if hasattr(identity_or_dir, "directory") else Path(identity_or_dir)
+    with tree_migration_lock(identity_dir):
+        return _recover_pending_upgrade_locked(identity_dir)
+
+
+def _refresh_tree_git_index(tree_dir: Path) -> None:
+    """Refresh `.git/index` stat cache after byte-exact backup restore without touching `.git/config`.
+
+    On Windows, a clean repository with mixed LF/CRLF working-tree files can have `git reset --hard`
+    record a different stat size in `.git/index` than the byte-exact backup file restored by
+    `_restore_files_from_backup`, causing `git status` to report spurious `M` even though `git diff`
+    is empty under the repository's own `core.autocrlf`. Re-indexing ONLY files where `git diff --quiet`
+    confirms zero content diff updates the `.git/index` stat cache while preserving `.git/config` and
+    working-tree bytes verbatim (Z6).
+    """
+    _run_git(tree_dir, "update-index", "-q", "--refresh", check=False)
+    dirty = _run_git(tree_dir, "diff-files", "--name-only", check=False)
+    if dirty.returncode != 0 or not dirty.stdout.strip():
+        return
+    stat_only: list[str] = []
+    for rel in dirty.stdout.splitlines():
+        rel = rel.strip()
+        if not rel:
+            continue
+        dq = _run_git(tree_dir, "diff", "--quiet", "--", rel, check=False)
+        if dq.returncode == 0:
+            stat_only.append(rel)
+    if stat_only:
+        _run_git(tree_dir, "add", "--", *stat_only, check=False)
+
+
+def _restore_files_from_backup(
+    identity_dir: Path,
+    backup_dir: Path,
+    files_map: dict[str, str],
+    *,
+    created_sidecars: list[str] | tuple[str, ...] = (),
+    remove_pending: bool = True,
+) -> list[str]:
+    """Atomically restore all files recorded in `files_map`, removing any node files or
+    upgrade-created sidecars absent from the pre-upgrade snapshot.
+
+    Defense-in-depth confinement (Z1/Z1b/Z2/Z3/Z4):
+    - Ancestor & worktree symlink/junction confinement is verified BEFORE deleting any live files
+      or calling `mkdir` (never creates directories or files outside `identity_dir`).
+    - Every backed-up file is written into a fresh same-directory temp file and swapped in via
+      `os.replace(tmp, dst)` so existing hard links to external inodes are NEVER overwritten.
+    - Sidecar cleanup is strictly restricted to `_STATE_SIDECAR_FILENAMES` + `.experience.lock`
+      (plus `.upgrade-pending.json` when `remove_pending=True`) and NEVER deletes any path in
+      `files_map`, outside `identity_dir`, or outside the fixed allowlist (e.g. `experience.jsonl`).
+    - Symlinks and Windows directory junctions are unlinked/removed as links only and NEVER
+      followed into targets outside `identity_dir`."""
+    identity_root = _assert_worktree_confined(identity_dir, files_map)
+    tree_dir = identity_dir / "tree"
+    backed_node_rels = {rel for rel in files_map if rel.startswith("tree/nodes/")}
+    nodes_dir = tree_dir / "nodes"
+    if nodes_dir.is_dir():
+        for existing in list(nodes_dir.glob("*.json")):
+            rel = existing.relative_to(identity_dir).as_posix()
+            if rel not in backed_node_rels:
+                _remove_confined_entry(identity_root, existing)
+
+    restored_files: list[str] = []
+    for rel, expected_sha in files_map.items():
+        clean_rel = _normalize_backup_rel(rel)
+        src = backup_dir / "files" / clean_rel
+        dst = identity_dir / clean_rel
+        _assert_confined_ancestors(identity_root, identity_dir, clean_rel, check_self=False)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if not dst.parent.resolve(strict=False).is_relative_to(identity_root):
+            raise RuntimeError(f"refusing to restore outside identity directory: {clean_rel!r}")
+        if os.path.islink(dst):
+            os.unlink(dst)
+        elif _is_windows_junction(dst):
+            os.rmdir(dst)
+        fd, tmp_name = tempfile.mkstemp(prefix=".restore-", suffix=".tmp", dir=str(dst.parent))
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                with src.open("rb") as sfh:
+                    shutil.copyfileobj(sfh, fh)
+            shutil.copystat(src, tmp_path)
+            if _file_sha256(tmp_path) != expected_sha:
+                raise RuntimeError(f"post-rollback SHA-256 mismatch for {clean_rel!r}")
+            os.replace(str(tmp_path), str(dst))
+        except BaseException:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+        if _file_sha256(dst) != expected_sha:
+            raise RuntimeError(f"post-rollback SHA-256 mismatch for {clean_rel!r}")
+        restored_files.append(clean_rel)
+
+    # 3a + Z1/Z1b/Z2/Z3: Clean up only allowlisted non-tree sidecars absent from the pre-upgrade snapshot.
+    allowed_cleanup = frozenset(_STATE_SIDECAR_FILENAMES) | {".experience.lock"}
+    if remove_pending:
+        allowed_cleanup = allowed_cleanup | {_UPGRADE_PENDING_NAME}
+    cleanup_candidates = set(created_sidecars) | {".experience.lock"}
+    if remove_pending:
+        cleanup_candidates.add(_UPGRADE_PENDING_NAME)
+    for raw_rel in sorted(cleanup_candidates):
+        try:
+            rel = _normalize_backup_rel(raw_rel)
+        except ValueError:
+            continue
+        if rel not in allowed_cleanup or rel in files_map:
+            continue
+        _remove_confined_entry(identity_root, identity_dir / rel)
+    return restored_files
+
+
+def upgrade(
+    identity,
+    *,
+    dry_run: bool = True,
+    verify_render_parity: bool = True,
+) -> dict[str, Any]:
+    """Lossless upgrade of a legacy identity to the 4-plane Behavior Tree topology (G7).
+
+    - Holds persistent external `tree_migration_lock` across the entire operation so concurrent
+      `Tree` readers/writers can never observe a torn half-swapped tree (zero TOCTOU).
+    - `dry_run=True` builds a real in-memory candidate `Tree`, runs plane-conflict detection,
+      ordered dry-run Selector dispatch equivalence, and real candidate render parity with zero
+      writes inside `identity.directory`.
+    - `dry_run=False` writes persistent `.upgrade-pending.json` before touching live files,
+      creates an immutable Git tag + SHA-256 file backup snapshot, stages and validates candidate
+      nodes in `backups/upgrade-<id>/staging/`, swaps atomically, and auto-recovers fail-closed
+      on either in-process exception or hard `SIGKILL`/`TerminateProcess`.
+    """
+    with tree_migration_lock(identity.directory):
+        _recover_pending_upgrade_locked(identity.directory)
+        tree = Tree(identity)
+        tree_dir = identity.directory / "tree"
+        # Capture pre-existing sidecars BEFORE running any checks so rollback leaves zero stray files (3a).
+        pre_existing_sidecars = {
+            name for name in _SIDECAR_FILENAMES if (identity.directory / name).is_file()
+        }
+        _, before_nodes = load_nodes_from_dir(tree_dir)
+
+        plane_conflicts = _detect_plane_conflicts(before_nodes)
+        name_collisions = [c for c in plane_conflicts if c.get("reason") == "name_collision"]
+        if name_collisions:
+            raise ValueError(
+                "upgrade aborted — plane node name collision(s): "
+                + ", ".join(f"{c['node']} ({c.get('existing_kind')} != {c.get('expected_kind')})" for c in name_collisions)
+            )
+
+        custom_names, ambiguous_selectors = _analyze_selector_customs(before_nodes, identity.directory)
+        after_nodes, added, moved = _plan_upgrade_nodes(before_nodes)
+
+        # Validate upgraded tree structure via Invariant Gate + build real in-memory candidate trees.
+        tree._validate_loaded_nodes(after_nodes)
+        before_tree = _build_candidate_tree(tree, before_nodes)
+        after_tree = _build_candidate_tree(tree, after_nodes)
+
+        selector_ok, selector_issues = _check_selector_equivalence(
+            before_nodes, after_nodes, before_tree=before_tree, after_tree=after_tree
+        )
+        if not selector_ok:
+            raise ValueError("upgrade aborted — Selector equivalence violated: " + "; ".join(selector_issues))
+
+        render_ok, render_issues = (
+            _check_render_parity(identity, after_tree) if verify_render_parity else (True, [])
+        )
+        if not render_ok:
+            raise ValueError("upgrade aborted — context_assembly render parity violated: " + "; ".join(render_issues))
+
+        needs_change = bool(added or moved)
+        report: dict[str, Any] = {
+            "ok": True,
+            "identity": identity.id,
+            "schema_version": SCHEMA_VERSION,
+            "dry_run": bool(dry_run),
+            "changed": needs_change,
+            "added_nodes": added,
+            "moved_nodes": moved,
+            "preserved_custom_nodes": custom_names,
+            "pending_review_nodes": ambiguous_selectors,
+            "plane_conflicts": plane_conflicts,
+            "selector_equivalent": selector_ok,
+            "render_parity_ok": render_ok,
+        }
+        if dry_run or not needs_change:
+            return report
+
+        # Z5: verify worktree & backups are confined inside identity_dir BEFORE any disk-writing op.
+        _assert_worktree_confined(identity.directory, {})
+
+        pending_path = identity.directory / _UPGRADE_PENDING_NAME
+        # Create immutable pre-upgrade backup snapshot + SHA-256 manifest + Git tag BEFORE writing!
+        now_ts = time.time()
+        digest = hashlib.sha256(
+            f"{identity.id}|{now_ts}|{sorted(before_nodes)}".encode("utf-8")
+        ).hexdigest()[:8]
+        backup_id = f"{int(now_ts)}-{digest}"
+        backup_dir = identity.directory / "backups" / f"upgrade-{backup_id}"
+        backup_dir.mkdir(parents=True, exist_ok=True)
+
+        git_repo = TreeGitRepo(tree_dir)
+        if not git_repo.is_repo():
+            raise RuntimeError(
+                f"tree git repository unavailable at {tree_dir}; cannot create verifiable pre-upgrade backup"
+            )
+        if not git_repo.status().get("clean", True):
+            git_repo.commit_all("pre-upgrade checkpoint", author="agent")
+        pre_upgrade_head = git_repo.head_sha()
+        if not pre_upgrade_head:
+            raise RuntimeError(
+                f"tree git repository at {tree_dir} has no valid HEAD commit; cannot create verifiable pre-upgrade backup"
+            )
+
+        file_hashes: dict[str, str] = {}
+        targets_to_backup: list[Path] = []
+        if (tree_dir / "manifest.json").is_file():
+            targets_to_backup.append(tree_dir / "manifest.json")
+        nodes_dir = tree_dir / "nodes"
+        if nodes_dir.is_dir():
+            targets_to_backup.extend(sorted(nodes_dir.glob("*.json")))
+        for extra_name in _SIDECAR_FILENAMES:
+            if extra_name not in pre_existing_sidecars:
+                continue
+            ep = identity.directory / extra_name
+            if ep.is_file():
+                targets_to_backup.append(ep)
+
+        for src in targets_to_backup:
+            rel = src.relative_to(identity.directory).as_posix()
+            dst = backup_dir / "files" / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+            file_hashes[rel] = _file_sha256(dst)
+
+        absent_files = sorted(name for name in _STATE_SIDECAR_FILENAMES if name not in file_hashes)
+
+        # Stage candidate tree files in `backups/upgrade-<id>/staging/` and validate BEFORE swapping (Astra #2).
+        staging_dir = backup_dir / "staging"
+        staging_dir.mkdir(parents=True, exist_ok=True)
+        if (tree_dir / "manifest.json").is_file():
+            shutil.copy2(tree_dir / "manifest.json", staging_dir / "manifest.json")
+        for nname, npayload in after_nodes.items():
+            write_node_file(staging_dir, npayload)
+        _, staged_loaded = load_nodes_from_dir(staging_dir)
+        tree._validate_loaded_nodes(staged_loaded)
+
+        git_tag = f"backup/pre-upgrade-{backup_id}"
+        # Write-once immutable pre-upgrade backup manifest + digest + external annotated Git tag.
+        # NEVER rewrite `manifest.json` or `manifest.sha256` after this point (eliminates the
+        # post-swap crash window between manifest replacement and digest replacement).
+        manifest_payload: dict[str, Any] = {
+            "backup_id": backup_id,
+            "identity": identity.id,
+            "schema_version": SCHEMA_VERSION,
+            "created_at": now_ts,
+            "git_tag": git_tag,
+            "pre_upgrade_head": pre_upgrade_head,
+            "files": file_hashes,
+            "absent_files": absent_files,
+        }
+        manifest_sha = _write_manifest_with_digest(backup_dir, manifest_payload)
+        inventory_sha = _backup_inventory_digest(manifest_payload)
+        git_repo.create_tag(
+            git_tag,
+            message=(
+                f"Pre-upgrade immutable backup {backup_id}\n"
+                f"backup_id={backup_id}\n"
+                f"inventory_sha256={inventory_sha}\n"
+                f"manifest_sha256={manifest_sha}"
+            ),
+        )
+        git_tag_created = True
+
+        # Persist transaction marker BEFORE touching live `tree/nodes/` so hard kill (SIGKILL /
+        # TerminateProcess) triggers fail-closed automatic rollback on the next process's tree load.
+        atomic_write(
+            pending_path,
+            json.dumps(
+                {
+                    "backup_id": backup_id,
+                    "backup_dir": str(backup_dir),
+                    "git_tag": git_tag if git_tag_created else None,
+                    "pid": os.getpid(),
+                    "started_at": time.time(),
+                },
+                ensure_ascii=False,
+                indent=2,
+                sort_keys=True,
+            )
+            + "\n",
+            private=True,
+        )
+
+        # Swap staged node files into live `tree/nodes/` with automatic crash-recovery rollback.
+        changed_paths: list[str] = []
+        try:
+            for name in [*added, *moved]:
+                fname = _node_filename(name)
+                shutil.copy2(staging_dir / "nodes" / fname, tree_dir / "nodes" / fname)
+                changed_paths.append(f"nodes/{fname}")
+            if git_repo.is_repo():
+                git_repo.commit_all(
+                    f"upgrade: lossless 4-plane migration (backup {backup_id})",
+                    author="agent",
+                    paths=changed_paths or None,
+                )
+        except Exception:
+            # Z5: verify worktree & all restore ancestors are confined BEFORE `git reset` or restore.
+            _assert_worktree_confined(identity.directory, file_hashes)
+            # Automatic recovery: restore pre-upgrade snapshot cleanly so zero half-written state remains.
+            if git_tag_created and git_repo.is_repo():
+                git_repo.reset(git_tag)
+            _restore_files_from_backup(identity.directory, backup_dir, file_hashes, remove_pending=False)
+            if git_repo.is_repo():
+                _refresh_tree_git_index(tree_dir)
+            try:
+                pending_path.unlink()
+            except OSError:
+                pass
+            raise
+
+        created_sidecars = sorted(
+            name for name in _SIDECAR_FILENAMES
+            if name not in pre_existing_sidecars and (identity.directory / name).is_file()
+        )
+        post_upgrade_head = git_repo.head_sha() if git_repo.is_repo() else ""
+        post_upgrade_payload: dict[str, Any] = {
+            "backup_id": backup_id,
+            "identity": identity.id,
+            "schema_version": SCHEMA_VERSION,
+            "created_sidecars": created_sidecars,
+            "post_upgrade_head": post_upgrade_head,
+            "post_upgrade_node_hashes": _snapshot_tree_node_hashes(identity.directory),
+            "post_upgrade_file_hashes": _snapshot_rollback_target_hashes(
+                identity.directory, extra_rels=file_hashes.keys()
+            ),
+        }
+        atomic_write(
+            backup_dir / _POST_UPGRADE_NAME,
+            json.dumps(post_upgrade_payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+            private=True,
+        )
+        # Clear pending transaction marker BEFORE releasing `tree_migration_lock`.
+        try:
+            pending_path.unlink()
+        except OSError:
+            pass
+
+        report.update({
+            "backup_id": backup_id,
+            "backup_dir": str(backup_dir),
+            "git_tag": git_tag if git_tag_created else None,
+            "file_count_backed_up": len(file_hashes),
+            "post_upgrade_head": post_upgrade_head,
+        })
+        return report
+
+
+def _load_post_upgrade_meta(
+    backup_dir: Path,
+    meta: dict[str, Any],
+    expected_backup_id: str,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Read post-upgrade baseline metadata from `backups/upgrade-<id>/post-upgrade.json`.
+    Returns `(post_meta, None)` on valid baseline, or `(None, error_reason)` if missing or corrupt."""
+    post_path = backup_dir / _POST_UPGRADE_NAME
+    if post_path.is_file():
+        try:
+            data = json.loads(post_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            return None, f"corrupt {_POST_UPGRADE_NAME} at {post_path}: {exc}"
+        if not isinstance(data, dict):
+            return None, f"corrupt {_POST_UPGRADE_NAME} at {post_path}: expected JSON object"
+        data_bid = str(data.get("backup_id") or "").strip()
+        if data_bid != expected_backup_id:
+            return None, (
+                f"{_POST_UPGRADE_NAME} backup_id mismatch at {post_path} "
+                f"(expected {expected_backup_id!r}, got {data_bid!r})"
+            )
+        pfh = data.get("post_upgrade_file_hashes")
+        if (
+            not isinstance(pfh, dict)
+            or not pfh
+            or not all(isinstance(k, str) and k and isinstance(v, str) and len(v) == 64 for k, v in pfh.items())
+        ):
+            return None, f"invalid or empty post_upgrade_file_hashes in {post_path}"
+        return data, None
+    # Legacy fallback: pre-split manifests stored post_upgrade_file_hashes inline.
+    pfh_legacy = meta.get("post_upgrade_file_hashes")
+    if isinstance(pfh_legacy, dict) and pfh_legacy:
+        return meta, None
+    return None, f"missing {_POST_UPGRADE_NAME} at {post_path}"
+
+
+def _detect_post_upgrade_changes(
+    identity_dir: Path,
+    meta: dict[str, Any],
+    git_repo: TreeGitRepo,
+    *,
+    post_meta: dict[str, Any] | None = None,
+) -> list[str]:
+    """Detect any additions, edits, or deletions made AFTER the upgrade commit across ALL
+    rollback-scoped target files (nodes, `tree/manifest.json`, `maintenance-state.json`,
+    `tree-stats.json`, `experience-meta.json`, etc.) (3b / Astra #2)."""
+    files_map = meta.get("files") if isinstance(meta.get("files"), dict) else {}
+    baseline = post_meta if isinstance(post_meta, dict) else meta
+    post_file_hashes = baseline.get("post_upgrade_file_hashes")
+    changed_items: list[str] = []
+    if isinstance(post_file_hashes, dict) and post_file_hashes:
+        cur_file_hashes = _snapshot_rollback_target_hashes(identity_dir, extra_rels=files_map.keys())
+        all_rels = sorted(set(post_file_hashes) | set(cur_file_hashes))
+        for rel in all_rels:
+            if post_file_hashes.get(rel) != cur_file_hashes.get(rel):
+                changed_items.append(Path(rel).stem if rel.startswith("tree/nodes/") else rel)
+        return changed_items
+
+    post_hashes = baseline.get("post_upgrade_node_hashes")
+    cur_hashes = _snapshot_tree_node_hashes(identity_dir)
+    if isinstance(post_hashes, dict) and post_hashes:
+        all_rels = sorted(set(post_hashes) | set(cur_hashes))
+        for rel in all_rels:
+            if post_hashes.get(rel) != cur_hashes.get(rel):
+                changed_items.append(Path(rel).stem)
+    else:
+        post_head = str(baseline.get("post_upgrade_head") or "").strip()
+        if post_head and git_repo.is_repo() and git_repo.head_sha() != post_head:
+            changed_items.append("HEAD_moved_after_upgrade")
+    return changed_items
+
+
+def _save_pre_rollback_safety_snapshot(
+    identity_dir: Path,
+    clean_id: str,
+    git_repo: TreeGitRepo,
+    *,
+    target_rels: Iterable[str] = (),
+) -> tuple[str, str | None]:
+    """Always preserve the FULL current pre-rollback state (all rollback-scoped target files:
+    `tree/manifest.json`, `tree/nodes/*.json`, `maintenance-state.json`, `tree-stats.json`,
+    `experience-meta.json`, etc. + immutable Git tag) before discarding post-upgrade edits (3b / Astra #2)."""
+    ts = int(time.time())
+    snap_name = f"pre-rollback-{clean_id}-{ts}"
+    snap_dir = identity_dir / "backups" / snap_name
+    if snap_dir.exists():
+        snap_name = f"{snap_name}-{hashlib.sha256(str(time.time_ns()).encode()).hexdigest()[:6]}"
+        snap_dir = identity_dir / "backups" / snap_name
+    snap_dir.mkdir(parents=True, exist_ok=True)
+    current_hashes = _snapshot_rollback_target_hashes(identity_dir, extra_rels=target_rels)
+    file_hashes: dict[str, str] = {}
+    for rel in sorted(current_hashes):
+        src = identity_dir / rel
+        if os.path.islink(src) or _is_windows_junction(src) or not src.is_file():
+            continue
+        dst = snap_dir / "files" / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
+        file_hashes[rel] = _file_sha256(dst)
+    tag_name: str | None = None
+    if git_repo.is_repo():
+        tag_name = f"backup/pre-rollback-{clean_id}-{ts}"
+        try:
+            git_repo.create_tag(tag_name, message=f"Pre-rollback safety snapshot before rolling back {clean_id}")
+        except ValueError:
+            tag_name = f"{tag_name}-{hashlib.sha256(str(time.time_ns()).encode()).hexdigest()[:6]}"
+            git_repo.create_tag(tag_name, message=f"Pre-rollback safety snapshot before rolling back {clean_id}")
+    atomic_write(
+        snap_dir / "manifest.json",
+        json.dumps(
+            {
+                "snapshot_id": snap_name,
+                "git_tag": tag_name,
+                "created_at": time.time(),
+                "files": file_hashes,
+            },
+            ensure_ascii=False,
+            indent=2,
+            sort_keys=True,
+        )
+        + "\n",
+        private=True,
+    )
+    return snap_name, tag_name
+
+
+def rollback(identity, backup_id: str, *, force: bool = False) -> dict[str, Any]:
+    """Restore an identity byte-for-byte to a pre-upgrade backup snapshot verified by SHA-256.
+
+    - Coordinates via persistent external `tree_migration_lock` and recovers any crashed upgrade first.
+    - Cleans up upgrade-created sidecars (e.g. `.experience.lock`) absent from pre-upgrade state (3a).
+    - Detects any post-upgrade edits across ALL rollback-scoped files (nodes, `tree/manifest.json`,
+      `maintenance-state.json`, etc.), saves a full pre-rollback safety snapshot + Git tag first,
+      and refuses to overwrite later edits unless `force=True` (3b / Astra #2).
+    """
+    clean_id = str(backup_id or "").strip()
+    if clean_id.startswith("upgrade-"):
+        clean_id = clean_id[len("upgrade-"):]
+    if not clean_id:
+        raise ValueError("backup_id is required")
+    backup_dir = identity.directory / "backups" / f"upgrade-{clean_id}"
+    manifest_path = backup_dir / "manifest.json"
+    if not manifest_path.is_file():
+        raise ValueError(f"backup {clean_id!r} not found")
+
+    with tree_migration_lock(identity.directory):
+        # Verify target backup archive completeness & external Git anchor BEFORE touching any live file or marker.
+        meta, files_map = _verify_backup_archive(
+            identity.directory,
+            backup_dir,
+            expected_backup_id=clean_id,
+        )
+        # Z4b / Z4j: verify worktree & all restore ancestors are confined BEFORE any disk-writing Git
+        # operation (`create_tag`, `config`, `reset`), pre-rollback snapshot, or `mkdir`.
+        _assert_worktree_confined(identity.directory, files_map)
+
+        # Without --force, fail closed if `.upgrade-pending.json` cannot be recovered automatically.
+        # With --force, the explicitly chosen target backup above is already 100% integrity-verified,
+        # allowing safe CLI recovery from a corrupt/unrecoverable `.upgrade-pending.json` (M3).
+        recovered_pending: dict[str, Any] | None = None
+        if not force:
+            recovered_pending = _recover_pending_upgrade_locked(identity.directory)
+
+        tree_dir = identity.directory / "tree"
+        git_tag = meta.get("git_tag")
+        git_repo = TreeGitRepo(tree_dir)
+
+        # 3b / Astra #2: Load post-upgrade baseline (`post-upgrade.json`) and detect post-upgrade
+        # edits across ALL target files BEFORE resetting anything!
+        # Fail closed when `post-upgrade.json` is missing or corrupt without `--force` so we never
+        # silently assume "no post-upgrade edits" and overwrite user changes.
+        post_meta, post_err = _load_post_upgrade_meta(backup_dir, meta, clean_id)
+        later_changes: list[str] = []
+        pre_rollback_snapshot: str | None = None
+        pre_rollback_tag: str | None = None
+        if post_err is not None:
+            if not force and not (recovered_pending and recovered_pending.get("backup_id") == clean_id):
+                raise ValueError(
+                    f"rollback refused: cannot verify post-upgrade edits ({post_err}); "
+                    f"re-run with --force to discard any unverified post-upgrade edits "
+                    f"(a pre-rollback safety snapshot will be saved first)"
+                )
+            if force:
+                pre_rollback_snapshot, pre_rollback_tag = _save_pre_rollback_safety_snapshot(
+                    identity.directory, clean_id, git_repo, target_rels=files_map.keys()
+                )
+        else:
+            later_changes = _detect_post_upgrade_changes(
+                identity.directory, meta, git_repo, post_meta=post_meta
+            )
+            if later_changes:
+                pre_rollback_snapshot, pre_rollback_tag = _save_pre_rollback_safety_snapshot(
+                    identity.directory, clean_id, git_repo, target_rels=files_map.keys()
+                )
+                if not force:
+                    raise ValueError(
+                        f"rollback refused: post-upgrade edits detected ({', '.join(later_changes)}); "
+                        f"pre-rollback safety snapshot saved ({pre_rollback_tag or pre_rollback_snapshot}); "
+                        f"re-run with --force to discard later edits"
+                    )
+
+        if git_tag and git_repo.is_repo():
+            git_repo.reset(git_tag)
+
+        # Security invariant (Z1/Z1b/Z2): NEVER trust unanchored `post-upgrade.json["created_sidecars"]`
+        # for file deletion (`post-upgrade.json` is strictly for post-upgrade edit conflict detection).
+        # Cleanup scope is strictly the Git-tag-anchored `manifest["absent_files"]` intersected with
+        # the fixed non-tree state allowlist `_STATE_SIDECAR_FILENAMES`.
+        cleanup_sidecars = sorted(
+            set(meta.get("absent_files") or ()) & set(_STATE_SIDECAR_FILENAMES)
+        )
+        restored_files = _restore_files_from_backup(
+            identity.directory,
+            backup_dir,
+            files_map,
+            created_sidecars=cleanup_sidecars,
+        )
+
+        if git_repo.is_repo():
+            _refresh_tree_git_index(tree_dir)
+
+        return {
+            "ok": True,
+            "identity": identity.id,
+            "backup_id": clean_id,
+            "git_tag": git_tag,
+            "restored_files": sorted(restored_files),
+            "verified_sha256": True,
+            **({"discarded_later_nodes": later_changes, "discarded_later_changes": later_changes} if later_changes else {}),
+            **({"pre_rollback_snapshot": pre_rollback_snapshot} if pre_rollback_snapshot else {}),
+            **({"pre_rollback_tag": pre_rollback_tag} if pre_rollback_tag else {}),
+        }

@@ -76,6 +76,7 @@ from .commons import (
 from .experience import ExperienceStream
 from .feeds import FeedWatch
 from .learning import Learning
+from .maintenance import MAINTENANCE_SKILLS, MaintenanceEngine, arbitrate_tick
 from .policy_compiler import (
     PolicyCompiler,
     classify_error,
@@ -337,6 +338,7 @@ class Life:
         self.hooks["skill"] = self.run_skill
         self.commons_space: CommonsSpace | None = commons_space
         self.experience = ExperienceStream(identity.directory, clock=clock)
+        self.maintenance = MaintenanceEngine(self)
         self._experience_bootstrapped_v1 = bool(saved.get("experience_bootstrapped_v1"))
         self._pending_room_handoffs: dict[str, list[str]] = {}
         self._pending_handoff_meta: dict[str, dict] = {}
@@ -2201,6 +2203,7 @@ class Life:
                 own_settings = None
                 proactive_mode = "on"
         learn_facts = self.learning.blackboard_facts(t, chat=chat) if hasattr(self.learning, "blackboard_facts") else {}
+        maint_facts = self.maintenance.blackboard_facts(t, chat=chat) if hasattr(self, "maintenance") else {}
         has_pending_work = bool(
             self.busy
             or self._queued
@@ -2236,6 +2239,7 @@ class Life:
         facts = {
             **self.facts,
             **learn_facts,
+            **maint_facts,
             "owner_active": desktop_input_active,
             "owner_idle_seconds": owner_idle_seconds,
             "desktop_input_active": desktop_input_active,
@@ -2780,6 +2784,43 @@ class Life:
                         + json.dumps(descendants, ensure_ascii=False)
                     )
             return "\n\n".join(parts)
+        if provider == "shadow_habits":
+            if hasattr(self, "maintenance") and self.maintenance is not None:
+                return self.maintenance.shadow_habits_context()
+            return ""
+        if provider == "open_commitments":
+            rows = [
+                r for r in self.intentions
+                if r.get("status", "active") in ("active", "deferred")
+                and str(r.get("breakpoint") or "").strip()
+            ]
+            if not rows:
+                return ""
+            lines = ["Open commitment breakpoints:"]
+            for r in rows[:12]:
+                lines.append(f"- [{r.get('id') or ''}] {str(r.get('what') or '').strip()} — breakpoint: {str(r.get('breakpoint') or '').strip()}")
+            return "\n".join(lines)
+        if provider == "open_commitments_shared":
+            cur_room = self._commons_room_of(chat)
+            if not cur_room:
+                return ""
+            rows = [
+                r for r in self.intentions
+                if r.get("status", "active") in ("active", "deferred")
+                and str(r.get("breakpoint") or "").strip()
+                and str(r.get("source_room") or "").strip().lstrip("#") == cur_room
+                and str(r.get("visibility") or "shared").strip().lower() != "private"
+            ]
+            if not rows:
+                return ""
+            lines = [f"Open room commitments (#{cur_room}):"]
+            for r in rows[:8]:
+                lines.append(f"- [{r.get('id') or ''}] {str(r.get('what') or '').strip()} — breakpoint: {str(r.get('breakpoint') or '').strip()}")
+            return "\n".join(lines)
+        if provider in ("action_ledger", "experience", "curated_experience_shared"):
+            # Rendered transactionally with per-chat `last_experience_seq` cursor in `Session._turn_context()`
+            # via `Life._active_experience_providers()` + `ExperienceStream.render_for_providers()`.
+            return ""
         return ""
 
     def assemble_context(
@@ -2852,6 +2893,65 @@ class Life:
             "full_rendered": "\n\n".join(full_parts),
         }
 
+    _EXPERIENCE_PROVIDERS = frozenset({"action_ledger", "experience", "curated_experience_shared"})
+
+    def _tree_manages_experience_providers(self) -> bool:
+        """True when the Behavior Tree declares explicit experience-context provider nodes
+        (Plane 2 `experience_context` / `shared_room_exp` / `private_exp`). Legacy pre-upgrade
+        trees without any experience provider nodes return False so they fall back cleanly."""
+        if self.tree.node("experience_context") is not None:
+            return True
+        for node in (self.tree.data.get("nodes") or ()):
+            do = node.get("do") if isinstance(node, dict) else None
+            inj = do.get("inject") if isinstance(do, dict) else None
+            provs = inj.get("providers") if isinstance(inj, dict) else None
+            if isinstance(provs, list) and any(p in self._EXPERIENCE_PROVIDERS for p in provs):
+                return True
+        return False
+
+    def _active_experience_providers(self, chat: str, *, job_kind: str = "owner") -> set[str] | None:
+        """Evaluate Plane 2 (`context_assembly`) to obtain active experience/ledger providers
+        for `chat`, enforcing L4 `PRIVATE_CONTEXT_PROVIDERS` isolation unconditionally."""
+        if not self._tree_manages_experience_providers():
+            return None
+        verb = "wake" if job_kind == "wake" else "respond"
+        bb = self._view(chat=chat, action={"name": verb, "verb": verb, "job_kind": job_kind})
+        assembled = self.tree.assemble_context(bb, record_use=False)
+        provs = {p for p in (assembled.get("providers") or ()) if p in self._EXPERIENCE_PROVIDERS}
+        if self._is_shared_chat(chat):
+            provs -= set(PRIVATE_CONTEXT_PROVIDERS)
+        return provs
+
+    def render_experience_via_tree(
+        self,
+        chat: str,
+        *,
+        after_seq: int = 0,
+        max_entries: int = 24,
+        max_chars: int = 6000,
+        job_kind: str = "owner",
+    ) -> tuple[str, int]:
+        """Render the opening experience & personal action ledger block for `chat` strictly
+        from the Behavior Tree's Plane 2 `context_assembly` providers (G7/G11 parity SSOT)."""
+        _, trust = self._experience_place_and_trust(chat)
+        provs = self._active_experience_providers(chat, job_kind=job_kind)
+        if provs is None:
+            return self.experience.render_delta(
+                for_chat=chat,
+                target_trust=trust,
+                after_seq=after_seq,
+                max_entries=max_entries,
+                max_chars=max_chars,
+            )
+        return self.experience.render_for_providers(
+            for_chat=chat,
+            target_trust=trust,
+            providers=provs,
+            after_seq=after_seq,
+            max_entries=max_entries,
+            max_chars=max_chars,
+        )
+
     def _route(self, chat, event) -> dict | None:
         """Evaluate the Behavior Tree from its root on `event`. Supports multi-step `Sequence`
         skill subtrees (halting on first skill failure) and `Selector` fallbacks (advancing to
@@ -2871,10 +2971,16 @@ class Life:
             res = self.tree.judge_tick(view, exclude_nodes=failed_nodes or None)
             if not res.taken:
                 break
+            arb = arbitrate_tick(res.taken)
+            if not arb.selected:
+                break
             if primary_taken is None:
-                primary_taken = res.primary
+                primary_taken = arb.selected[0]
+            if arb.maintenance_only:
+                self.maintenance.run_same_tick_maintenance(chat, arb.selected)
+                break
             step_failed = False
-            for taken in res.taken:
+            for taken in arb.selected:
                 node_name = str(taken.get("node") or "")
                 if node_name in executed_nodes:
                     continue
@@ -3195,12 +3301,22 @@ class Life:
             if name.startswith("tick:"):
                 hook(now)
         self._intentions_due(now)
-        # Evaluate rising-edge situation leaves directly from the Behavior Tree via canonical `tick(root, B)`.
+        # Evaluate rising-edge situation leaves directly from the Behavior Tree via canonical `tick(root, B)`,
+        # enforcing L4 same-tick arbitration (`safety > dispatch > self_maintenance`) before any side effect.
         sit_view = self._view(now=now)
-        for taken in self.tree.judge_situations(sit_view, self.held):
-            if (taken.get("answer") or {}).get("notify") == "limit":
-                self._sleep_notified = True
-            self._answer(MAIN, taken, view=sit_view)
+        fired = self.tree.judge_situations(sit_view, self.held)
+        arb = arbitrate_tick(fired)
+        for preempted in arb.preempted_maintenance:
+            pname = str(preempted.get("node") or "")
+            if pname:
+                self.held.discard(pname)
+        if arb.maintenance_only:
+            self.maintenance.run_same_tick_maintenance(MAIN, arb.selected, now=now)
+        else:
+            for taken in arb.selected:
+                if (taken.get("answer") or {}).get("notify") == "limit":
+                    self._sleep_notified = True
+                self._answer(MAIN, taken, view=sit_view)
 
     def _release_deferred(self) -> None:
         """Release sleep-deferred chats through T_0's deferred_wakeup node once awake."""
@@ -4363,6 +4479,7 @@ class Life:
             )
             session.capability_header = lambda chat=chat: self.capability_header(chat)
             session.assemble_context = lambda action, chat=chat, **kw: self.assemble_context(chat, action, **kw)
+            session.experience_providers = lambda job_kind="owner", chat=chat: self._active_experience_providers(chat, job_kind=job_kind)
             session.memory_mount_index = lambda: self.tree.memory_mount_index()
             session.resolve_mentions = lambda text, chat=chat: self.resolve_mentions(chat, text)
             session.explain = lambda error, chat=chat: self.model_problem(chat, error)
@@ -5265,7 +5382,22 @@ class Life:
                 or data.get("from_owner")
                 or str(data.get("by") or "").strip().lower() == "owner"
             )
-            is_self_internal_kind = kind in ("intention.due", "calendar.due", "skill.escalated", "room.handoff", "commons.send")
+            is_self_internal_kind = (
+                kind in (
+                    "intention.due",
+                    "calendar.due",
+                    "skill.escalated",
+                    "room.handoff",
+                    "commons.send",
+                    "turn.settled",
+                    "world.idle",
+                    "chat.quiet",
+                    "chat.child_done",
+                    "learning.consolidate_ready",
+                    "sleep.deferred_ready",
+                )
+                or (kind == "asp.outcome" and str(event.get("origin_whose") or "").strip().lower() == "own")
+            )
             is_shared_room_handoff = bool(
                 kind == "intention.due"
                 and (
@@ -5275,9 +5407,36 @@ class Life:
                 )
             )
             if is_shared_room_handoff:
-                snap["initiator"] = "own"
+                # H4: Distinguish a peer-relayed request (`source_message_id` authored by a peer or owner
+                # in persisted Commons history) from a note the agent left itself from the room.
+                handoff_initiator = "own"
+                handoff_sender = ""
+                src_msg_id = str(data.get("source_message_id") or "").strip()
+                src_room = str(data.get("source_room") or "").strip().lstrip("#") or None
+                if src_msg_id and self.commons_space is not None:
+                    try:
+                        persisted = self.commons_space.get_message(src_msg_id, room=src_room)
+                    except Exception:
+                        persisted = None
+                    if isinstance(persisted, dict):
+                        if persisted.get("from_owner") is True:
+                            handoff_initiator = "owner"
+                            handoff_sender = "owner"
+                        elif str(persisted.get("sender_id") or "").strip() == str(self.identity.id):
+                            handoff_initiator = "own"
+                        else:
+                            handoff_initiator = "peer"
+                            who_name = str(persisted.get("sender_name") or persisted.get("sender_id") or "").strip()
+                            if who_name:
+                                handoff_sender = f"peer:{who_name}"
+                elif isinstance(data.get("verified_owner_message"), dict) and data["verified_owner_message"].get("id"):
+                    handoff_initiator = "owner"
+                    handoff_sender = "owner"
+                if handoff_sender:
+                    snap["sender"] = handoff_sender
+                snap["initiator"] = handoff_initiator
                 snap["channel_trust"] = "peer"
-                snap["provenance"] = "own"
+                snap["provenance"] = handoff_initiator
                 snap["untrusted_source"] = True
             elif event.get("own") or (is_self_internal_kind and not is_owner):
                 snap["initiator"] = "own"
@@ -5388,6 +5547,13 @@ class Life:
                     if st_raw and st_raw not in {"done", "ok", "completed", "success", "finished"}:
                         reason = str(row.get("output") or row.get("error") or "").strip()
                         failed_outcomes.append(f"python {st_raw}: {reason}" if reason else f"python {st_raw}")
+                elif row.get("event") == "task_step" and row.get("kind") == "skill":
+                    st_raw = str(row.get("status") or "").strip().lower()
+                    if row.get("ok") is False or (st_raw and st_raw not in {"done", "ok", "completed", "success", "finished"}):
+                        sk = str(row.get("skill") or "skill").strip()
+                        reason = str(row.get("error") or row.get("output") or "").strip()
+                        state_lbl = st_raw or "failed"
+                        failed_outcomes.append(f"{sk} {state_lbl}: {reason}" if reason else f"{sk} {state_lbl}")
             # Positive 3-clause host-verified ledger gate (never trusts model prose):
             # 1. Real writes / side effects (`has_substantive_work`), OR
             # 2. Any host-verified tool/cell failure (`failed_outcomes`), OR
@@ -5403,13 +5569,13 @@ class Life:
                     isinstance(r, dict)
                     and (
                         (r.get("event") == "action" and not self._is_readonly_quiet_action(r, ended_silently=False))
-                        or (r.get("event") == "task_step" and r.get("kind") in ("skill", "cell"))
+                        or (
+                            r.get("event") == "task_step"
+                            and r.get("kind") == "skill"
+                            and not self._is_readonly_quiet_task_step(r, ended_silently=False)
+                        )
                     )
                     for r in (turn_rows or ())
-                )
-                or any(
-                    str(t or "").strip().lower() == "python"
-                    for t in (getattr(session, "_turn_tools", ()) or ())
                 )
             )
             outcome_text = _strip_thought_tags(str(getattr(session, "_last_private_outcome", "") or ""))
@@ -5458,7 +5624,7 @@ class Life:
                     ),
                     "commitment",
                 )
-                entry_status = "completed"
+                entry_status = "handled"
                 entry_outcome = f"{commitment_kind} reviewed silently (no tools executed)"
             elif failed_outcomes:
                 entry_status = "failed"
@@ -5622,6 +5788,11 @@ class Life:
             workspace = self.identity.workspace_snapshot()
         except (OSError, ValueError):
             workspace = None
+        try:
+            from .migration import doctor as _doctor_identity
+            schema_health = _doctor_identity(self.identity)
+        except Exception:
+            schema_health = None
         return {
             "identity": self.identity.id,
             "name": self.identity.name,
@@ -5639,6 +5810,7 @@ class Life:
             "has_user_profile": self._user_profile_populated(),
             "has_memory": has_mem,
             "workspace": workspace,
+            **({"schema_health": schema_health} if schema_health is not None else {}),
             "presence": self.identity.presence(),
             "facts": view_facts,
             "places": [
@@ -7294,7 +7466,7 @@ class Life:
                 places=places_map,
                 origin={"chat": chat, "time": self.clock(), "by": origin_by},
             )
-        except (ValueError, TypeError) as error:
+        except (ValueError, TypeError, RuntimeError) as error:
             if authority not in ("owner", "own"):
                 return {"error": str(error)}
             return {"error": str(error), **self._tree_error_hints()}
@@ -7683,6 +7855,13 @@ class Life:
         if name == "builtin.dream":
             self.learning.run_dream_async()
             return {"end": "done"}
+        if name in MAINTENANCE_SKILLS:
+            return self.maintenance.run_skill(
+                chat,
+                name,
+                args=args if isinstance(args, dict) else None,
+                branch=(taken or {}).get("node"),
+            )
         meta = self.chats.meta(chat)
         place = self.places.get(meta.get("place"))
         kind = place.kind if place is not None else None
@@ -8133,11 +8312,19 @@ class Life:
     @staticmethod
     def _is_readonly_quiet_action(row: dict, *, ended_silently: bool = False) -> bool:
         """True when an `action` record is purely read-only inspection or passive status
-        (so checking around during an idle wake and ending silently still latches `_idle_settled`)."""
+        (or a silent shell/python execution whose side effects are judged objectively by
+        `_workspace_snapshot`), so checking around during an idle wake and ending silently
+        does not fabricate action-ledger rows or block `_idle_settled` (H3 / 6a / 6b)."""
         verb = str(row.get("verb") or "").strip().lower()
-        always_quiet = {"end_turn_silent", "state", "recall", "history", "set_presence"}
+        always_quiet = {
+            "end_turn_silent", "state", "recall", "history", "set_presence",
+            "read", "read_file", "view_file", "view_file_outline", "view_code_item",
+            "list_dir", "find_by_name", "grep", "grep_search", "glob", "search",
+            "search_web", "stat", "ls", "cat", "head", "tail",
+            "browser__read", "browser__look", "browser__elements",
+        }
         if ended_silently:
-            always_quiet.add("python")
+            always_quiet.update({"python", "shell", "run", "bash", "run_command", "exec", "terminal"})
         if verb in always_quiet:
             return True
         args = row.get("args") if isinstance(row.get("args"), dict) else {}
@@ -8158,6 +8345,30 @@ class Life:
             return op in ("list", "read")
         return False
 
+    @staticmethod
+    def _is_readonly_quiet_task_step(row: dict, *, ended_silently: bool = False) -> bool:
+        """True when a `task_step(kind='skill')` record is purely read-only inspection (e.g.
+        `read`, `read_file`, `grep`, `list_dir`, `search`) or a silent shell/python execution
+        whose workspace side effects are judged objectively by `_workspace_snapshot` (6a/6b/H3)."""
+        skill = str(row.get("skill") or "").strip().lower()
+        if not skill:
+            return False
+        if row.get("ok") is False or str(row.get("status") or "").strip().lower() in ("error", "failed", "refused"):
+            return False
+        readonly_skills = {
+            "read", "read_file", "view_file", "view_file_outline", "view_code_item",
+            "list_dir", "find_by_name", "grep", "grep_search", "glob", "search",
+            "search_web", "stat", "ls", "cat", "head", "tail",
+            "end_turn_silent", "state", "recall", "history", "set_presence",
+            "life__state", "life__recall", "life__history", "life__set_presence",
+            "browser__read", "browser__look", "browser__elements",
+        }
+        if skill in readonly_skills:
+            return True
+        if ended_silently and skill in ("run", "run_command", "shell", "bash", "exec", "terminal", "python", "cell"):
+            return True
+        return False
+
     @classmethod
     def _is_substantive_dialogue_turn(cls, user_text: str, answer_text: str, turn_rows: list[dict]) -> bool:
         """True when a dialogue turn involved real tool/state work or substantive conversation
@@ -8171,6 +8382,67 @@ class Life:
             if ev == "action" and not cls._is_readonly_quiet_action(r):
                 return True
         return len(str(user_text or "").strip()) >= 20 or len(str(answer_text or "").strip()) >= 60
+
+    _SNAPSHOT_SKIP_DIRS = frozenset({".git", "__pycache__", ".venv", "venv", "node_modules", ".pytest_cache", ".mypy_cache"})
+
+    def _workspace_folder_for_chat(self, chat: str) -> Path | None:
+        """Resolve the writable local workspace directory for `chat` (worktree copy, bound
+        folder place, or identity's personal workspace for `MAIN`) for H3 snapshot diffing."""
+        try:
+            meta = self.chats.meta(chat)
+        except Exception:
+            meta = {}
+        copied = (meta.get("copy") or {}).get("folder")
+        if copied:
+            p = Path(copied)
+            if p.is_dir():
+                return p
+        place_id = meta.get("place")
+        if place_id and place_id in self.places:
+            pobj = self.places[place_id]
+            if getattr(pobj, "kind", None) == "folder":
+                f = (getattr(pobj, "row", None) or {}).get("folder")
+                if f and Path(f).is_dir():
+                    return Path(f)
+        if chat == MAIN or not place_id:
+            try:
+                ws = self.identity.workspace_dir()
+                if ws is not None and Path(ws).is_dir():
+                    return Path(ws)
+            except Exception:
+                pass
+        return None
+
+    def _workspace_snapshot(self, chat: str, *, max_files: int = 8000) -> dict[str, tuple[int, int]] | None:
+        """Capture a deterministic `{rel_posix: (mtime_ns, size)}` snapshot of `chat`'s active
+        workspace folder so H3 detects genuine file writes/deletes from `python` cells without
+        counting read-only `print(1)` cells as side effects."""
+        import os
+
+        root = self._workspace_folder_for_chat(chat)
+        if root is None or not root.is_dir():
+            return None
+        snap: dict[str, tuple[int, int]] = {}
+        count = 0
+        try:
+            root_str = str(root)
+            for dirpath, dirnames, filenames in os.walk(root_str):
+                dirnames[:] = [d for d in dirnames if d not in self._SNAPSHOT_SKIP_DIRS]
+                rel_dir = os.path.relpath(dirpath, root_str)
+                for fname in filenames:
+                    count += 1
+                    if count > max_files:
+                        return snap
+                    fpath = os.path.join(dirpath, fname)
+                    rel = fname if rel_dir == "." else f"{rel_dir}/{fname}".replace("\\", "/")
+                    try:
+                        st = os.stat(fpath)
+                        snap[rel] = (int(st.st_mtime_ns), int(st.st_size))
+                    except OSError:
+                        continue
+        except OSError:
+            return None
+        return snap
 
     def _run(self, chat, job):
         session = self._session(chat)
@@ -8209,6 +8481,7 @@ class Life:
         bound_place_obj = self.places.get(bound_place_id) if bound_place_id else None
         is_folder_turn = bool(bound_place_obj is not None and bound_place_obj.kind == "folder" and hasattr(bound_place_obj, "_snapshot"))
         before_snap = bound_place_obj._snapshot() if is_folder_turn else None
+        ws_before_snap = self._workspace_snapshot(chat)
         if is_folder_turn and before_snap is not None:
             self._turn_folder_snaps[chat] = (bound_place_id, bound_place_obj, before_snap)
         is_review_only = bool(job.data.get("review_only"))
@@ -8507,7 +8780,19 @@ class Life:
                     )
                 except Exception:
                     pass
-            decision = self._record_wake_trace(chat, job, events, answer, start_seq, facts=turn_facts)
+            ended_silently_pre = bool(not answer and getattr(session, "_silent_tool_note", None))
+            folder_mutated = bool(is_folder_turn and before_snap is not None and bound_place_obj._snapshot() != before_snap)
+            workspace_mutated = bool(ws_before_snap is not None and self._workspace_snapshot(chat) != ws_before_snap)
+            decision = self._record_wake_trace(
+                chat,
+                job,
+                events,
+                answer,
+                start_seq,
+                facts=turn_facts,
+                ended_silently=ended_silently_pre,
+                workspace_mutated=bool(folder_mutated or workspace_mutated),
+            )
             turn_rows = [r for r in self.chats.read(chat) if int(r.get("seq") or 0) >= start_seq]
             # Auto-writeback outcome onto any due agent calendar blocks executed in this wake,
             # preserving any richer outcome the agent already wrote via life.calendar(op="update").
@@ -8526,14 +8811,19 @@ class Life:
             # Distinguish silent substantive work (mutating tools, files, calendar/memory/intention
             # writes, explicit messages/reactions/showcase) from read-only inspection + silent exit
             # or passive presence updates so idle checks reliably latch `_idle_settled = True`.
-            ended_silently = bool(getattr(session, "_silent_tool_note", None) or decision == "silent_done")
+            ended_silently = bool(ended_silently_pre or decision == "silent_done")
             has_substantive_work = bool(
                 answer
                 or decision not in ("silent_done", "error")
-                or (is_folder_turn and before_snap is not None and bound_place_obj._snapshot() != before_snap)
+                or folder_mutated
+                or workspace_mutated
                 or any(
                     r.get("event") in ("calendar", "intention", "norm", "memory", "artifact", "msg_reaction", "showcase")
-                    or (r.get("event") == "task_step" and r.get("kind") in ("skill", "cell"))
+                    or (
+                        r.get("event") == "task_step"
+                        and r.get("kind") == "skill"
+                        and not self._is_readonly_quiet_task_step(r, ended_silently=ended_silently)
+                    )
                     or (
                         r.get("event") == "action"
                         and not self._is_readonly_quiet_action(r, ended_silently=ended_silently)
@@ -8703,6 +8993,8 @@ class Life:
         *,
         error: BaseException | None = None,
         facts: dict | None = None,
+        ended_silently: bool = False,
+        workspace_mutated: bool = False,
     ) -> str:
         """Record a 0-LLM decision trace entry for System 2 -> System 1 PolicyCompiler."""
         decision = "error" if error is not None else "silent_done"
@@ -8716,25 +9008,32 @@ class Life:
             from harness.sdk import approval as approval_ssot
 
             used_skills: set[str] = set()
+            substantive_skills: set[str] = set()
             verbs_set: set[str] = set()
+            silent_no_mutation = bool(ended_silently or (not answer and not workspace_mutated))
             for r in rows:
                 ev_kind_row = r.get("event")
                 if ev_kind_row == "task_step" and r.get("kind") == "skill" and r.get("skill"):
                     skill_name = str(r["skill"])
                     if not approval_ssot.is_host_bridge_tool(skill_name):
                         used_skills.add(skill_name)
+                        if not self._is_readonly_quiet_task_step(r, ended_silently=silent_no_mutation):
+                            substantive_skills.add(skill_name)
                 elif ev_kind_row == "action" and r.get("verb"):
                     verb = str(r["verb"])
                     verbs_set.add(verb)
                     if verb == "read_skill" and isinstance(r.get("args"), dict) and r["args"].get("name"):
                         used_skills.add(str(r["args"]["name"]))
+                        substantive_skills.add(str(r["args"]["name"]))
                     elif verb in learned_names:
                         used_skills.add(verb)
+                        substantive_skills.add(verb)
                 elif ev_kind_row == "outcome" and isinstance(r.get("verb"), str) and r["verb"].startswith("skill "):
                     if r.get("end") == "done":
                         sname = r["verb"][6:].strip()
                         if sname:
                             used_skills.add(sname)
+                            substantive_skills.add(sname)
             skills_used = sorted(used_skills)
             verbs_used = sorted(verbs_set)
             # Introspective/meta-only and purely read-only inspection verbs (plus passive
@@ -8747,19 +9046,19 @@ class Life:
                 if r.get("event") == "action"
                 and r.get("verb")
                 and str(r["verb"]) not in _internal_verbs
-                and not self._is_readonly_quiet_action(r)
+                and not self._is_readonly_quiet_action(r, ended_silently=silent_no_mutation)
             })
             err_row = next((r for r in reversed(rows) if r.get("event") == "error"), None)
             error_kind: str | None = None
             if error is not None:
                 decision = "error"
                 error_kind = classify_error_kind(error)
-            elif not answer and err_row is not None and not skills_used and not external_verbs:
+            elif not answer and err_row is not None and not substantive_skills and not external_verbs and not workspace_mutated:
                 decision = "error"
                 error_kind = classify_error_kind(err_row.get("error"), code=err_row.get("code"))
             elif answer:
                 decision = "replied"
-            elif skills_used or external_verbs:
+            elif workspace_mutated or substantive_skills or external_verbs:
                 decision = "acted"
             else:
                 decision = "silent_done"

@@ -19,17 +19,20 @@ gated by the caller-supplied Invariant Gate before taking effect.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from copy import deepcopy
 import hashlib
 import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import tempfile
 import threading
 from typing import Any, Callable
 
+from harness.core.procs import file_lock
 from harness.sdk import atomic_write
 
 FORMAT = 8
@@ -37,10 +40,85 @@ FORMAT = 8
 _GIT_BIN: str | None = shutil.which("git")
 _TEMPLATE_LOCK = threading.Lock()
 _TEMPLATE_DIR: Path | None = None
+_TREE_LOCK_GUARD = threading.Lock()
+_TREE_PROCESS_LOCKS: dict[str, threading.RLock] = {}
+_TREE_LOCK_DEPTH: dict[tuple[str, int], int] = {}
+
+
+def _tree_lock_path(identity_dir: Path) -> Path:
+    """Return a stable, never-unlinked cross-process lock file path OUTSIDE `identity_dir`
+    (`identity_dir.parent / '.locks' / 'tree-<sha24>.lock'`). Keeping the lock outside
+    `identity_dir` guarantees zero stray files during `doctor`/`--dry-run`/`--rollback` (3a),
+    and never unlinking it prevents POSIX `flock` inode replacement races (Astra seq 771)."""
+    resolved = os.path.realpath(str(identity_dir))
+    key = hashlib.sha256(resolved.encode("utf-8")).hexdigest()[:24]
+    lock_dir = Path(resolved).parent / ".locks"
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    return lock_dir / f"tree-{key}.lock"
+
+
+@contextmanager
+def tree_migration_lock(identity_or_dir):
+    """Reentrant cross-thread + cross-process exclusive lock for Behavior Tree loads,
+    `doctor()`, `upgrade()`, `rollback()`, and crash recovery.
+
+    - Same thread re-entry increments a depth counter without re-acquiring the OS lock.
+    - Other threads in the same process serialize on the per-identity `threading.RLock`.
+    - Other processes serialize on the persistent OS `file_lock` inode."""
+    identity_dir = identity_or_dir.directory if hasattr(identity_or_dir, "directory") else Path(identity_or_dir)
+    resolved = os.path.realpath(str(identity_dir))
+    with _TREE_LOCK_GUARD:
+        rlock = _TREE_PROCESS_LOCKS.get(resolved)
+        if rlock is None:
+            rlock = threading.RLock()
+            _TREE_PROCESS_LOCKS[resolved] = rlock
+    depth_key = (resolved, threading.get_ident())
+    rlock.acquire()
+    try:
+        depth = _TREE_LOCK_DEPTH.get(depth_key, 0)
+        _TREE_LOCK_DEPTH[depth_key] = depth + 1
+        lock_path = _tree_lock_path(identity_dir)
+        if depth == 0:
+            with file_lock(lock_path, blocking=True):
+                yield lock_path
+        else:
+            yield lock_path
+    finally:
+        new_depth = _TREE_LOCK_DEPTH.get(depth_key, 1) - 1
+        if new_depth <= 0:
+            _TREE_LOCK_DEPTH.pop(depth_key, None)
+        else:
+            _TREE_LOCK_DEPTH[depth_key] = new_depth
+        rlock.release()
 
 
 def git_available() -> bool:
     return bool(_GIT_BIN)
+
+
+def _terminate_process_tree(proc: subprocess.Popen[str]) -> None:
+    """Terminate a timed-out `git` process and all of its descendants cleanly (no orphans)."""
+    if proc.poll() is not None:
+        return
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                capture_output=True,
+                timeout=5,
+                check=False,
+            )
+        except Exception:
+            pass
+    else:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
 
 
 def _run_git(
@@ -49,6 +127,7 @@ def _run_git(
     check: bool = True,
     author_name: str = "Harness Agent",
     author_email: str = "agent@harness.local",
+    timeout: float | None = None,
 ) -> subprocess.CompletedProcess[str]:
     if not _GIT_BIN:
         raise RuntimeError("git executable not found on PATH")
@@ -60,17 +139,47 @@ def _run_git(
         "GIT_TERMINAL_PROMPT": "0",
     }
     env = {**os.environ, **env_overrides}
-    return subprocess.run(
-        [_GIT_BIN, *args],
-        cwd=str(repo_dir),
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        env=env,
-        check=check,
-        timeout=30,
-    )
+    cmd = [_GIT_BIN, *args]
+    popen_kwargs: dict[str, Any] = {
+        "cwd": str(repo_dir),
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "env": env,
+    }
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    else:
+        popen_kwargs["start_new_session"] = True
+    proc = subprocess.Popen(cmd, **popen_kwargs)
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _terminate_process_tree(proc)
+        try:
+            proc.communicate(timeout=5)
+        except Exception:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=5)
+            except Exception:
+                pass
+        if check:
+            raise subprocess.TimeoutExpired(cmd, timeout or 0)
+        return subprocess.CompletedProcess(
+            cmd,
+            124,
+            stdout="",
+            stderr=f"git command timed out after {timeout}s",
+        )
+    if check and proc.returncode != 0:
+        raise subprocess.CalledProcessError(proc.returncode, cmd, output=stdout, stderr=stderr)
+    return subprocess.CompletedProcess(cmd, proc.returncode, stdout=stdout, stderr=stderr)
 
 
 def _node_filename(name: str) -> str:
@@ -187,9 +296,20 @@ T_MIN_NODES: tuple[dict[str, Any], ...] = (
         },
     },
     {
-        "name": "base_context",
+        "name": "context_assembly",
         "parent": "root",
         "order": 200.0,
+        "kind": "parallel",
+        "policy": "collect",
+        "invariant": "soft",
+        "about": "Plane 2: working memory, exposure-gated cross-place experience, and shadow habits assembly",
+        "when": {"always": True},
+        "do": None,
+    },
+    {
+        "name": "base_context",
+        "parent": "context_assembly",
+        "order": 100.0,
         "kind": "leaf",
         "invariant": "soft",
         "about": "private cognitive entry -> assemble lightweight places and norms",
@@ -198,6 +318,46 @@ T_MIN_NODES: tuple[dict[str, Any], ...] = (
             {"action": ["respond", "wake"]},
         ]},
         "do": {"inject": {"providers": ["places", "norms"]}},
+    },
+    {
+        "name": "experience_context",
+        "parent": "context_assembly",
+        "order": 150.0,
+        "kind": "selector",
+        "invariant": "soft",
+        "about": "exposure-gated action ledger, cross-place experience, and open commitments",
+        "when": {"always": True},
+        "do": None,
+    },
+    {
+        "name": "shared_room_exp",
+        "parent": "experience_context",
+        "order": 100.0,
+        "kind": "leaf",
+        "invariant": "soft",
+        "about": "shared room -> inject exposure-gated action ledger, shared curated experience, and shared open commitments",
+        "when": {"fact": "chat_others", "is": True},
+        "do": {"inject": {"providers": ["action_ledger", "curated_experience_shared", "open_commitments_shared"]}},
+    },
+    {
+        "name": "private_exp",
+        "parent": "experience_context",
+        "order": 200.0,
+        "kind": "leaf",
+        "invariant": "soft",
+        "about": "private chat -> inject personal action ledger, full cross-place experience, and open commitments",
+        "when": {"fact": "chat_others", "is": False},
+        "do": {"inject": {"providers": ["action_ledger", "experience", "open_commitments"]}},
+    },
+    {
+        "name": "shadow_habits_ctx",
+        "parent": "context_assembly",
+        "order": 180.0,
+        "kind": "leaf",
+        "invariant": "soft",
+        "about": "private chat -> surface proposed/shadow habit hints for waking reconciliation",
+        "when": {"fact": "chat_others", "is": False},
+        "do": {"inject": {"providers": ["shadow_habits"]}},
     },
     {
         "name": "dispatch",
@@ -319,7 +479,7 @@ EXT_CHANNELS_NODES: tuple[dict[str, Any], ...] = (
     },
     {
         "name": "shared_space_context",
-        "parent": "root",
+        "parent": "context_assembly",
         "order": 250.0,
         "kind": "leaf",
         "invariant": "hard",
@@ -356,7 +516,7 @@ EXT_CALENDAR_NODES: tuple[dict[str, Any], ...] = (
     },
     {
         "name": "wake_calendar_context",
-        "parent": "root",
+        "parent": "context_assembly",
         "order": 220.0,
         "kind": "leaf",
         "invariant": "soft",
@@ -372,7 +532,7 @@ EXT_CALENDAR_NODES: tuple[dict[str, Any], ...] = (
 EXT_PLAN_MODE_NODES: tuple[dict[str, Any], ...] = (
     {
         "name": "plan_mode_context",
-        "parent": "root",
+        "parent": "context_assembly",
         "order": 230.0,
         "kind": "leaf",
         "invariant": "soft",
@@ -447,6 +607,84 @@ EXT_LEARNING_NODES: tuple[dict[str, Any], ...] = (
         ]},
         "do": {"skill": "builtin.review"},
     },
+    {
+        "name": "self_maintenance",
+        "parent": "root",
+        "order": 400.0,
+        "kind": "parallel",
+        "policy": "collect",
+        "invariant": "soft",
+        "about": "Plane 4: orthogonal self-maintenance skills governed by L4 same-tick arbitration",
+        "when": {"always": True},
+        "do": None,
+    },
+    {
+        "name": "context_compaction",
+        "parent": "self_maintenance",
+        "order": 100.0,
+        "kind": "leaf",
+        "invariant": "soft",
+        "about": "active conversation window >= 70% full (with backoff circuit-breaker) -> compact context",
+        "when": {"all": [
+            {"fact": "context_fill_ratio", "gte": 0.70},
+            {"fact": "compacting", "is": False},
+            {"fact": "compact_backoff_ok", "is": True},
+        ]},
+        "do": {"skill": "builtin.compact_context"},
+    },
+    {
+        "name": "own_consolidation",
+        "parent": "self_maintenance",
+        "order": 200.0,
+        "kind": "parallel",
+        "policy": "collect",
+        "invariant": "soft",
+        "about": "awake & learning enabled -> orthogonal read-only-stream maintenance skills",
+        "when": {"all": [
+            {"fact": "asleep", "is": False},
+            {"fact": "learning_mode", "in": ["on", "review_first", "replay_always"]},
+        ]},
+        "do": None,
+    },
+    {
+        "name": "experience_curation",
+        "parent": "own_consolidation",
+        "order": 100.0,
+        "kind": "leaf",
+        "invariant": "soft",
+        "decorator": {"cooldown": 60.0},
+        "about": "uncurated non-maintenance experience >= 6 -> write visibility-split curated summaries",
+        "when": {"fact": "uncurated_experience", "gte": 6},
+        "do": {"skill": "builtin.curate_experience"},
+    },
+    {
+        "name": "memory_consolidation",
+        "parent": "own_consolidation",
+        "order": 200.0,
+        "kind": "leaf",
+        "invariant": "soft",
+        "decorator": {"cooldown": 300.0},
+        "about": "chat quiet >= 300s with unconsolidated turns -> consolidate declarative facts & open commitments",
+        "when": {"all": [
+            {"fact": "chat_quiet_seconds", "gte": 300},
+            {"fact": "unconsolidated_turns", "gte": 1},
+        ]},
+        "do": {"skill": "builtin.update_memory"},
+    },
+    {
+        "name": "tree_evolution",
+        "parent": "own_consolidation",
+        "order": 300.0,
+        "kind": "leaf",
+        "invariant": "soft",
+        "decorator": {"cooldown": 1800.0},
+        "about": "idle >= 1800s with anchored habit evidence -> stage proposed/shadow tree candidates",
+        "when": {"all": [
+            {"fact": "idle_seconds", "gte": 1800},
+            {"fact": "habit_evidence_ready", "is": True},
+        ]},
+        "do": {"skill": "builtin.evolve_tree"},
+    },
 )
 
 # ── Autonomous Rule Branch Additions ──
@@ -454,7 +692,7 @@ EXT_LEARNING_NODES: tuple[dict[str, Any], ...] = (
 RULE_AUTONOMOUS_NODES: tuple[dict[str, Any], ...] = (
     {
         "name": "wake_context",
-        "parent": "root",
+        "parent": "context_assembly",
         "order": 210.0,
         "kind": "leaf",
         "invariant": "soft",
@@ -542,7 +780,7 @@ PRACTICE_DUE_NODE: dict[str, Any] = {
 
 NATURAL_VOICE_NODE: dict[str, Any] = {
     "name": "natural_voice",
-    "parent": "root",
+    "parent": "context_assembly",
     "order": 230.0,
     "kind": "leaf",
     "invariant": "soft",
@@ -562,7 +800,7 @@ NATURAL_VOICE_NODE: dict[str, Any] = {
 
 CONVERSATIONAL_PRESENCE_NODE: dict[str, Any] = {
     "name": "conversational_presence",
-    "parent": "root",
+    "parent": "context_assembly",
     "order": 232.0,
     "kind": "leaf",
     "invariant": "soft",
@@ -583,7 +821,7 @@ CONVERSATIONAL_PRESENCE_NODE: dict[str, Any] = {
 
 ACTION_BEFORE_REPLY_NODE: dict[str, Any] = {
     "name": "action_before_reply",
-    "parent": "root",
+    "parent": "context_assembly",
     "order": 235.0,
     "kind": "leaf",
     "invariant": "soft",
@@ -619,7 +857,7 @@ COMMONS_SIDEBAR_QUIET_NODE: dict[str, Any] = {
 
 COMMONS_ETIQUETTE_NODE: dict[str, Any] = {
     "name": "commons_etiquette",
-    "parent": "root",
+    "parent": "context_assembly",
     "order": 255.0,
     "kind": "leaf",
     "invariant": "soft",
@@ -721,6 +959,7 @@ def _build_seed_template() -> Path:
             for node in T_MIN_NODES:
                 write_node_file(tmp, node)
             _run_git(tmp, "init", "-q", "-b", "t_min")
+            _run_git(tmp, "config", "core.autocrlf", "false")
             _run_git(tmp, "add", "manifest.json", "nodes")
             _run_git(tmp, "commit", "-q", "-m", "T_min: universal minimal complete root behavior tree")
             _run_git(tmp, "tag", "seed/t_min")
@@ -915,7 +1154,7 @@ class TreeGitRepo:
                 pass
         return tuple(entries)
 
-    def head_sha(self) -> str:
+    def head_sha(self, *, timeout: float | None = None) -> str:
         git_dir = self.dir / ".git"
         if not git_available() or not git_dir.is_dir():
             return ""
@@ -931,10 +1170,11 @@ class TreeGitRepo:
                     return text[:40]
             except OSError:
                 pass
-        res = _run_git(self.dir, "rev-parse", "HEAD", check=False)
+        kw = {"timeout": timeout} if timeout is not None else {}
+        res = _run_git(self.dir, "rev-parse", "HEAD", check=False, **kw)
         return res.stdout.strip() if res.returncode == 0 else ""
 
-    def current_branch(self) -> str:
+    def current_branch(self, *, timeout: float | None = None) -> str:
         git_dir = self.dir / ".git"
         if not git_available() or not git_dir.is_dir():
             return "main"
@@ -951,10 +1191,11 @@ class TreeGitRepo:
                     return text[:10]
             except OSError:
                 pass
-        res = _run_git(self.dir, "symbolic-ref", "--short", "HEAD", check=False)
+        kw = {"timeout": timeout} if timeout is not None else {}
+        res = _run_git(self.dir, "symbolic-ref", "--short", "HEAD", check=False, **kw)
         if res.returncode == 0 and res.stdout.strip():
             return res.stdout.strip()
-        return self.head_sha()[:10] or "HEAD"
+        return self.head_sha(timeout=timeout)[:10] or "HEAD"
 
     def branches(self) -> list[str]:
         git_dir = self.dir / ".git"
@@ -974,20 +1215,31 @@ class TreeGitRepo:
         res = _run_git(self.dir, "for-each-ref", "--format=%(refname:short)", "refs/heads", check=False)
         return [ln.strip() for ln in res.stdout.splitlines() if ln.strip()] if res.returncode == 0 else []
 
-    def status(self) -> dict[str, Any]:
+    def status(self, *, timeout: float | None = None) -> dict[str, Any]:
         if not self.is_repo():
             return {"git": False, "branch": "main", "head": "", "clean": True, "dirty": []}
         fp = self._worktree_fingerprint()
         if self._status_cache is not None and self._status_cache[0] == fp:
             dirty = list(self._status_cache[1])
         else:
-            res = _run_git(self.dir, "--no-optional-locks", "status", "--porcelain", check=False)
+            kw = {"timeout": timeout} if timeout is not None else {}
+            res = _run_git(self.dir, "--no-optional-locks", "status", "--porcelain", check=False, **kw)
+            if res.returncode != 0:
+                return {
+                    "git": True,
+                    "branch": self.current_branch(timeout=timeout),
+                    "head": self.head_sha(timeout=timeout),
+                    "clean": False,
+                    "dirty": [],
+                    "error": (res.stderr or res.stdout or f"git status failed (rc={res.returncode})").strip(),
+                    "timed_out": res.returncode == 124,
+                }
             dirty = [ln for ln in res.stdout.splitlines() if ln.strip()]
             self._status_cache = (self._worktree_fingerprint(), list(dirty))
         return {
             "git": True,
-            "branch": self.current_branch(),
-            "head": self.head_sha(),
+            "branch": self.current_branch(timeout=timeout),
+            "head": self.head_sha(timeout=timeout),
             "clean": len(dirty) == 0,
             "dirty": dirty,
         }
@@ -1201,6 +1453,28 @@ class TreeGitRepo:
                 _run_git(self.dir, "reset", "--hard", prev_sha, check=False)
                 raise ValueError(f"invariant gate rejected revert of {commit_ref!r}: {err}") from None
         return {"ok": True, "reverted": commit_ref, "head": self.head_sha()}
+
+    def create_tag(self, tag_name: str, message: str = "") -> dict[str, Any]:
+        """Create an immutable Git tag pointing at current HEAD (used for pre-upgrade backups)."""
+        clean_tag = str(tag_name or "").strip()
+        if not clean_tag:
+            raise ValueError("tag_name is required")
+        if not self.is_repo():
+            return {"ok": False, "git": False, "tag": clean_tag}
+        args = ["tag", "-a", clean_tag, "-m", message or f"backup {clean_tag}"] if message else ["tag", clean_tag]
+        res = _run_git(self.dir, *args, check=False)
+        if res.returncode != 0:
+            raise ValueError((res.stderr or res.stdout).strip())
+        return {"ok": True, "git": True, "tag": clean_tag, "head": self.head_sha()}
+
+    def list_tags(self, prefix: str = "") -> list[str]:
+        if not self.is_repo():
+            return []
+        args = ["tag", "--list"] + ([f"{prefix}*"] if prefix else [])
+        res = _run_git(self.dir, *args, check=False)
+        if res.returncode != 0:
+            return []
+        return [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
 
     def reset(
         self,

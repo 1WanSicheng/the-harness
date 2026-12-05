@@ -176,6 +176,7 @@ class UnifiedExperienceStreamTests(unittest.TestCase):
         )
         life.start()
         life.attach_commons(commons)
+        life.paused = True
 
         # Create a project folder place and a Commons #lounge room chat.
         proj_dir = self.root / "harness-policy"
@@ -188,12 +189,13 @@ class UnifiedExperienceStreamTests(unittest.TestCase):
         main_sess = life._session(MAIN)
         main_sess.turn("Let's ship Phase 2 Unified-Self experience stream today.")
 
-        # 2. #Lounge sees [owner @ main] and [self @ main] in `_turn_context()`, NOT duplicated.
+        # 2. Under I8 Exposure Gate, private `main` dialogue MUST NOT auto-leak into `#Lounge`
+        # (`local_commons`), while remaining fully visible in private project chats (checked in #4).
         lounge_sess = life._session(room_chat)
         lounge_ctx_1 = lounge_sess._turn_context()
-        self.assertIn("owner @ main]", lounge_ctx_1)
-        self.assertIn("Let's ship Phase 2 Unified-Self experience stream today.", lounge_ctx_1)
-        self.assertIn("self @ main]", lounge_ctx_1)
+        self.assertNotIn("owner @ main]", lounge_ctx_1)
+        self.assertNotIn("Let's ship Phase 2 Unified-Self experience stream today.", lounge_ctx_1)
+        self.assertNotIn("self @ main]", lounge_ctx_1)
         # `_turn_context()` alone is pure and does NOT advance persisted cursor before a clean turn.
         self.assertEqual(int(lounge_sess.state.get("last_experience_seq") or 0), 0)
 
@@ -360,10 +362,16 @@ class UnifiedExperienceStreamTests(unittest.TestCase):
         self.assertNotIn("SuperSecretPass99!", disk_text)
         self.assertNotIn("ghp_1234567890abcdefABCDEF123456", disk_text)
 
-        block, _ = stream.render_delta(for_chat="place-commons-room-lounge", target_trust="local_commons", after_seq=0)
-        self.assertIn("[REDACTED_SECRET]", block)
-        self.assertNotIn("sk-proj-AbCdEf1234567890xyz", block)
-        self.assertNotIn("SuperSecretPass99!", block)
+        # Private chat sees scrubbed placeholder (never raw secrets); shared room sees nothing (I8).
+        priv_block, _ = stream.render_delta(for_chat="place-harness-policy", target_trust="private_owner", after_seq=0)
+        self.assertIn("[REDACTED_SECRET]", priv_block)
+        self.assertNotIn("sk-proj-AbCdEf1234567890xyz", priv_block)
+        self.assertNotIn("SuperSecretPass99!", priv_block)
+
+        room_block, _ = stream.render_delta(for_chat="place-commons-room-lounge", target_trust="local_commons", after_seq=0)
+        self.assertEqual(room_block, "")
+        self.assertNotIn("sk-proj-AbCdEf1234567890xyz", room_block)
+        self.assertNotIn("SuperSecretPass99!", room_block)
 
     def test_compaction_proof_provenance_in_rollup_and_compaction_prompts(self):
         ident = Identity("neon-compact")
@@ -459,6 +467,7 @@ class UnifiedExperienceStreamTests(unittest.TestCase):
         )
         life.start()
         life.attach_commons(commons)
+        life.paused = True
 
         room_chat = "place-commons-room-lounge"
         life.chats.ensure(room_chat, kind="place", title="Commons · lounge", place="commons", thing="room:lounge")
@@ -574,6 +583,7 @@ class UnifiedExperienceStreamTests(unittest.TestCase):
         )
         life.start()
         life.attach_commons(commons)
+        life.paused = True
 
         child_chat = life.chats.new(
             "Implement PR 410",
@@ -589,10 +599,16 @@ class UnifiedExperienceStreamTests(unittest.TestCase):
 
         room_chat = "place-commons-room-lounge"
         life.chats.ensure(room_chat, kind="place", title="Commons · lounge", place="commons", thing="room:lounge")
+        # Private main chat recalls full sub-window title and outcome prose.
+        main_ctx = life._session(MAIN)._turn_context()
+        self.assertIn("self @ project:harness-policy]", main_ctx)
+        self.assertIn("Implement PR 410", main_ctx)
+        self.assertIn("Merged PR #410 with green CI.", main_ctx)
+        # Shared room sees only I8-sanitized ledger metadata (never private project title/outcome prose).
         lounge_ctx = life._session(room_chat)._turn_context()
-        self.assertIn("self @ project:harness-policy]", lounge_ctx)
-        self.assertIn("Implement PR 410", lounge_ctx)
-        self.assertIn("Merged PR #410 with green CI.", lounge_ctx)
+        self.assertIn("self @ private]", lounge_ctx)
+        self.assertIn("status=completed", lounge_ctx)
+        self.assertNotIn("Merged PR #410 with green CI.", lounge_ctx)
 
     def test_bounded_retention_dedupe_and_external_session_no_diary(self):
         ident = Identity("neon-ret")
@@ -752,6 +768,7 @@ class UnifiedExperienceStreamTests(unittest.TestCase):
         )
         life.start()
         life.attach_commons(commons)
+        life.paused = True
 
         proj_dir = self.root / "proj-habit"
         proj_dir.mkdir(parents=True, exist_ok=True)
@@ -864,6 +881,7 @@ class UnifiedExperienceStreamTests(unittest.TestCase):
         )
         life.start()
         life.attach_commons(commons)
+        life.paused = True
 
         proj_chat = "place-harness-policy"
         life.chats.ensure(proj_chat, kind="place", title="harness-policy", place="harness-policy")
@@ -915,9 +933,14 @@ class UnifiedExperienceStreamTests(unittest.TestCase):
         sub_sess = life._session(sub_chat)
         sub_sess.chat = _StubChat(["Delegated verification complete: all checks pass."])
         sub_sess.turn("Run delegated checks", from_owner=False, sender="Neon", from_chat=MAIN)
+        main_ctx_after_sub = life._session(MAIN)._turn_context()
+        self.assertIn("Delegated verification complete: all checks pass.", main_ctx_after_sub)
+        self.assertIn("self @ project:harness-policy]", main_ctx_after_sub)
+        # I8 privacy (PR #416 L1/L2): shared room sees sanitized structural status, never private outcome prose.
         lounge_ctx = life._session(room_chat)._turn_context()
-        self.assertIn("Delegated verification complete: all checks pass.", lounge_ctx)
-        self.assertIn("self @ project:harness-policy]", lounge_ctx)
+        self.assertIn("trigger=delegated", lounge_ctx)
+        self.assertIn("self @ private]", lounge_ctx)
+        self.assertNotIn("Delegated verification complete: all checks pass.", lounge_ctx)
 
         # Calling `_on_delegated_finished` right after must NOT duplicate the entry
         count_after_sub = len(life.experience.entries())
@@ -1173,6 +1196,7 @@ class UnifiedExperienceStreamTests(unittest.TestCase):
         )
         life.start()
         life.attach_commons(commons)
+        life.paused = True
 
         # 1. Day-0 authorized-habit framing in static system (both native & ACP, private & shared)
         main_sess = life._session(MAIN)
