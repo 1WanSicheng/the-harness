@@ -62,7 +62,7 @@ from datetime import date as Date, datetime
 from . import channels as channels_module
 from . import places as places_module
 from .chats import MAIN, Chats, _format_elapsed, outcome_fields
-from .reactions import FACTS, PRIVATE_CONTEXT_PROVIDERS, Tree
+from .reactions import FACTS, PRIVATE_CONTEXT_PROVIDERS, Tree, extract_matched_condition
 from harness.sdk import authority as safety
 from .approvals import Approvals, parse as parse_code
 from .calendar import Calendar, iso as calendar_iso
@@ -339,6 +339,7 @@ class Life:
         self.experience = ExperienceStream(identity.directory, clock=clock)
         self._experience_bootstrapped_v1 = bool(saved.get("experience_bootstrapped_v1"))
         self._pending_room_handoffs: dict[str, list[str]] = {}
+        self._pending_handoff_meta: dict[str, dict] = {}
         self._bootstrap_experience_if_needed()
         self._commons_seen_seq: dict[str, int] = {}      # room_chat -> highest Commons seq already delivered/seen by that room session
         self._last_room_to_personal_wake_at: float | None = None
@@ -5126,10 +5127,47 @@ class Life:
             return f"action={cond['action']!r}"
         return ""
 
+    def _state_conditions_for_taken(self, taken: dict) -> list[dict]:
+        """Collect all concrete non-`always` state conditions satisfied along the active BT
+        path from `root` to the firing leaf so parent-gated `always` leaves record the real
+        ancestor condition(s) that gated them."""
+        if not isinstance(taken, dict):
+            return []
+        precomputed = taken.get("matched_conditions")
+        if isinstance(precomputed, list) and precomputed:
+            conds = [c for c in precomputed if isinstance(c, dict) and c != {"always": True}]
+            if conds:
+                return conds
+        tree = getattr(self, "tree", None)
+        if tree is None:
+            return []
+        node_name = str(taken.get("node") or "").strip()
+        raw_path = taken.get("path")
+        if isinstance(raw_path, (list, tuple)) and raw_path:
+            path = [str(p) for p in raw_path if p]
+        elif node_name and hasattr(tree, "path_of"):
+            path = list(tree.path_of(node_name))
+        elif node_name:
+            path = [node_name]
+        else:
+            path = []
+        if not path:
+            return []
+        if hasattr(tree, "matched_conditions_on_path"):
+            return list(tree.matched_conditions_on_path(path))
+        conds = []
+        for anc_name in path:
+            anc = tree.node(anc_name)
+            mc = extract_matched_condition((anc or {}).get("when"))
+            if mc is not None:
+                conds.append(mc)
+        return conds
+
     def _format_trigger_label(self, event, taken=None) -> str:
         """Build a concise, factual causal trigger label for the host-verified personal action
         ledger. Preserves untrusted peer/external sender provenance and extracts real state
-        conditions for situation-triggered habits (never falling back to branch name alone)."""
+        conditions along the active BT path for situation-triggered habits (never falling back
+        to branch name alone or bare `always` when an ancestor condition gated the leaf)."""
         if isinstance(event, dict):
             kind = str(event.get("kind") or "").strip()
             data = event.get("data") if isinstance(event.get("data"), dict) else {}
@@ -5174,6 +5212,27 @@ class Life:
             if kind:
                 return kind
         if isinstance(taken, dict):
+            conds = self._state_conditions_for_taken(taken)
+            if conds:
+                parts = [
+                    expr for expr in (self._format_state_condition(c) for c in conds)
+                    if expr and expr != "always"
+                ]
+                if parts:
+                    joined = " & ".join(parts)
+                    if len(joined) > 120:
+                        # Keep the most-specific conditions (closest to leaf) if path is very deep.
+                        kept: list[str] = []
+                        used = 0
+                        for part in reversed(parts):
+                            extra = len(part) + (3 if kept else 0)
+                            if kept and used + extra > 120:
+                                break
+                            kept.append(part)
+                            used += extra
+                        kept.reverse()
+                        joined = " & ".join(kept)
+                    return f"state({joined[:120]})"
             node_name = str(taken.get("node") or "").strip()
             node_obj = self.tree.node(node_name) if node_name and getattr(self, "tree", None) is not None else None
             cond_expr = self._format_state_condition((node_obj or {}).get("when"))
@@ -5220,12 +5279,18 @@ class Life:
                 snap["summary"] = clean_summary[:160]
             return snap
         if isinstance(taken, dict):
-            node_name = str(taken.get("node") or "").strip()
-            node_obj = self.tree.node(node_name) if node_name and getattr(self, "tree", None) is not None else None
-            when_cond = (node_obj or {}).get("when")
+            conds = self._state_conditions_for_taken(taken)
             snap = {"kind": "state"}
-            if isinstance(when_cond, dict):
-                snap["condition"] = copy.deepcopy(when_cond)
+            if len(conds) == 1:
+                snap["condition"] = copy.deepcopy(conds[0])
+            elif len(conds) > 1:
+                snap["condition"] = {"all": copy.deepcopy(conds)}
+            else:
+                node_name = str(taken.get("node") or "").strip()
+                node_obj = self.tree.node(node_name) if node_name and getattr(self, "tree", None) is not None else None
+                when_cond = (node_obj or {}).get("when")
+                if isinstance(when_cond, dict):
+                    snap["condition"] = copy.deepcopy(when_cond)
             if clean_summary:
                 snap["summary"] = clean_summary[:160]
             return snap
@@ -5290,11 +5355,33 @@ class Life:
                     shown = verbs[:12]
                     extra = f" (+{len(verbs) - len(shown)})" if len(verbs) > len(shown) else ""
                     action_summary = "tools: " + ", ".join(shown) + extra
+            # Inspect host-recorded tool outcomes for this turn: any non-success tool
+            # outcome MUST record `status="failed"` with the real host failure reason(s),
+            # never trusting model prose claiming success.
+            failed_outcomes: list[str] = []
+            for row in (turn_rows or ()):
+                if not isinstance(row, dict) or row.get("event") != "outcome":
+                    continue
+                end_raw = str(row.get("end") or "").strip().lower()
+                is_failed = bool(
+                    (end_raw and end_raw not in {"done", "ok", "completed", "success"})
+                    or (not end_raw and (row.get("ok") is False or row.get("error")))
+                )
+                if is_failed:
+                    verb = str(row.get("verb") or "tool").strip()
+                    reason = str(row.get("reason") or row.get("error") or row.get("result") or "").strip()
+                    state_lbl = end_raw or "failed"
+                    failed_outcomes.append(f"{verb} {state_lbl}: {reason}" if reason else f"{verb} {state_lbl}")
             # Host-verified ledger invariant: NEVER record a 0-tool model text self-claim into
             # `self_action`; only turns with host-verified executed actions/side-effects enter.
-            if not has_substantive_work and not action_summary:
+            if not has_substantive_work and not action_summary and not failed_outcomes:
                 return
-            entry_outcome = outcome_text or action_summary
+            if failed_outcomes:
+                entry_status = "failed"
+                entry_outcome = "; ".join(failed_outcomes)
+            else:
+                entry_status = "completed"
+                entry_outcome = outcome_text or action_summary
             if not entry_outcome:
                 return
             primary_ev = next((e for e in reversed(events or ()) if isinstance(e, dict) and e.get("kind")), None)
@@ -5314,7 +5401,7 @@ class Life:
                 trigger_event=self._compact_trigger_event(primary_ev, summary=trigger),
                 branch=branch,
                 action_summary=action_summary or None,
-                status="completed",
+                status=entry_status,
                 outcome=entry_outcome,
             )
         except Exception:
@@ -6154,7 +6241,12 @@ class Life:
             except ValueError as err:
                 return {"error": str(err)}
             row = self.chats.record(chat, "reply", text=text, sender=self.identity.name, explicit=True, commons_id=msg["id"])
-            self._complete_pending_room_handoffs(chat, commons_room, msg)
+            explicit_hid = (
+                (request.get("handoff_id") or request.get("action_id"))
+                if isinstance(request, dict)
+                else None
+            )
+            self._complete_pending_room_handoffs(chat, commons_room, msg, explicit_handoff_id=explicit_hid)
             try:
                 self.experience.append(
                     chat=chat,
@@ -6274,11 +6366,131 @@ class Life:
             self.commons_space.set_presence(self.identity.id, self.identity.name, text, source=src)
         return {"ok": True, "presence": pres}
 
-    def _complete_pending_room_handoffs(self, room_chat: str, slug: str, msg: dict) -> None:
+    _HANDOFF_EN_STOPWORDS = frozenset({
+        "the", "and", "for", "that", "this", "with", "from", "have", "will", "are",
+        "was", "were", "been", "being", "you", "your", "not", "but", "all", "can",
+        "had", "her", "his", "one", "our", "out", "has", "its", "now", "just", "also",
+        "into", "about", "there", "their", "then", "than", "them", "they", "what",
+        "when", "where", "which", "who", "why", "how", "more", "some", "very", "here",
+        "ok", "hi", "hey", "hello", "yes", "no", "is", "to", "of", "in", "on", "at",
+        "it", "be", "as", "or", "an", "we", "my", "me",
+    })
+
+    @classmethod
+    def _compact_handoff_body(cls, text: str) -> str:
+        """Strip `@mentions`, whitespace, and punctuation for high-fidelity containment checks."""
+        body = re.sub(r"@[A-Za-z0-9_.-]+", " ", str(text or ""))
+        return "".join(re.findall(r"[a-z0-9\u4e00-\u9fff]+", body.lower()))
+
+    @classmethod
+    def _extract_handoff_units(cls, text: str) -> tuple[set[str], set[str]]:
+        """Extract `(all_units, id_tokens)` from `text` after stripping `@mentions`.
+        `id_tokens` captures alphanumeric identifiers/numbers (e.g. `k1`, `7854ff96`, `411`)
+        that a faithful delivery must preserve."""
+        body = re.sub(r"@[A-Za-z0-9_.-]+", " ", str(text or ""))
+        raw_ascii = re.findall(r"[a-z0-9]+", body.lower())
+        ascii_units = {
+            tok for tok in raw_ascii
+            if (len(tok) >= 2 and tok not in cls._HANDOFF_EN_STOPWORDS) or tok.isdigit()
+        }
+        id_tokens = {tok for tok in ascii_units if any(ch.isdigit() for ch in tok)}
+        cjk_units: set[str] = set()
+        for run in re.findall(r"[\u4e00-\u9fff]+", body):
+            if len(run) == 1:
+                cjk_units.add(run)
+            else:
+                for idx in range(len(run) - 1):
+                    cjk_units.add(run[idx : idx + 2])
+        return ascii_units | cjk_units, id_tokens
+
+    @classmethod
+    def _handoff_message_covers(
+        cls,
+        *,
+        action_id: str,
+        handoff_text: str,
+        handoff_reply_to: str | None,
+        sent_text: str,
+        sent_reply_to: str | None,
+        explicit_handoff_id: str | None = None,
+    ) -> bool:
+        """Return True ONLY on two principled proofs of delivery:
+        1. Explicit handoff ID match (`explicit_handoff_id == action_id` or `action_id` cited in `sent_text`).
+        2. High-fidelity delivery of the handoff body: direct normalized containment (ignoring
+           `@mentions`, whitespace, and punctuation) OR >= 75% semantic-unit coverage (100%
+           for short <=2-unit handoffs) with every numeric/alphanumeric identifier preserved.
+        Never marks a handoff delivered based solely on shared `reply_to` or 1–2 common words."""
+        del handoff_reply_to, sent_reply_to
+        clean_aid = str(action_id or "").strip()
+        clean_sent = str(sent_text or "").strip()
+        if not clean_sent:
+            return False
+        if explicit_handoff_id:
+            if isinstance(explicit_handoff_id, (list, tuple, set)):
+                explicit_ids = {str(x).strip() for x in explicit_handoff_id if str(x).strip()}
+            else:
+                explicit_ids = {
+                    part.strip()
+                    for part in re.split(r"[\s,;]+", str(explicit_handoff_id))
+                    if part.strip()
+                }
+            if clean_aid and clean_aid in explicit_ids:
+                return True
+        if clean_aid and clean_aid in clean_sent:
+            return True
+        clean_handoff = str(handoff_text or "").strip()
+        if not clean_handoff:
+            return False
+        compact_h = cls._compact_handoff_body(clean_handoff)
+        compact_s = cls._compact_handoff_body(clean_sent)
+        if not compact_h or not compact_s:
+            return False
+        if compact_h in compact_s:
+            return True
+        h_units, h_ids = cls._extract_handoff_units(clean_handoff)
+        if not h_units:
+            return False
+        s_units, _ = cls._extract_handoff_units(clean_sent)
+        if h_ids and not h_ids.issubset(s_units):
+            return False
+        overlap = h_units & s_units
+        if len(h_units) <= 2:
+            return len(overlap) == len(h_units)
+        return (len(overlap) / len(h_units)) >= 0.75
+
+    def _handoff_meta_for(self, action_id: str, slug: str) -> tuple[str, str | None]:
+        """Resolve queued handoff text & optional `reply_to` from in-memory metadata or
+        persisted `experience.jsonl` ledger entry."""
+        meta = self._pending_handoff_meta.get(action_id)
+        if isinstance(meta, dict):
+            return str(meta.get("text") or ""), (str(meta.get("reply_to") or "").strip() or None)
+        for row in reversed(self.experience.entries()):
+            if row.get("kind") == "self_action" and row.get("action_id") == action_id:
+                summary = str(row.get("action_summary") or "").strip()
+                prefix = f"handoff to #{slug}: "
+                if summary.startswith(prefix):
+                    htext = summary[len(prefix):].strip()
+                elif ": " in summary and summary.startswith("handoff to #"):
+                    htext = summary.split(": ", 1)[1].strip()
+                else:
+                    htext = summary
+                targs = row.get("tool_args") if isinstance(row.get("tool_args"), dict) else {}
+                rto = str(targs.get("reply_to") or "").strip() or None
+                return htext, rto
+        return "", None
+
+    def _complete_pending_room_handoffs(
+        self,
+        room_chat: str,
+        slug: str,
+        msg: dict,
+        *,
+        explicit_handoff_id: str | None = None,
+    ) -> None:
         """Link terminal room delivery (`sent to #<room> (msg_id=...)`) STRICTLY onto queued
-        Private->Room handoff action IDs that were delivered into the active room-seat turn
-        (`session._pending_handoff_action_ids`), never falsely completing queued handoffs from
-        an unrelated room reply."""
+        Private->Room handoff action IDs in `session._pending_handoff_action_ids` that this
+        outgoing room message actually delivers, leaving unrelated replies from marking an
+        undelivered handoff completed."""
         try:
             sess = self.sessions.get(room_chat)
             aids: list[str] = (
@@ -6288,20 +6500,41 @@ class Life:
             )
             if not aids:
                 return
+            sent_text = str((msg or {}).get("text") or "")
+            sent_reply_to = str((msg or {}).get("reply_to") or "").strip() or None
+            matched_aids: list[str] = []
+            remaining_turn_aids: list[str] = []
+            for aid in aids:
+                htext, hreply = self._handoff_meta_for(aid, slug)
+                if self._handoff_message_covers(
+                    action_id=aid,
+                    handoff_text=htext,
+                    handoff_reply_to=hreply,
+                    sent_text=sent_text,
+                    sent_reply_to=sent_reply_to,
+                    explicit_handoff_id=explicit_handoff_id,
+                ):
+                    matched_aids.append(aid)
+                else:
+                    remaining_turn_aids.append(aid)
+            if not matched_aids:
+                return
             if sess is not None and hasattr(sess, "_pending_handoff_action_ids"):
-                sess._pending_handoff_action_ids.clear()
+                sess._pending_handoff_action_ids = remaining_turn_aids
+            matched_set = set(matched_aids)
             queued = self._pending_room_handoffs.get(room_chat)
             if queued:
-                aid_set = set(aids)
-                remaining = [qid for qid in queued if qid not in aid_set]
+                remaining = [qid for qid in queued if qid not in matched_set]
                 if remaining:
                     self._pending_room_handoffs[room_chat] = remaining
                 else:
                     self._pending_room_handoffs.pop(room_chat, None)
+            for aid in matched_aids:
+                self._pending_handoff_meta.pop(aid, None)
             msg_id = str((msg or {}).get("id") or "").strip()
             outcome = f"sent to #{slug} (msg_id={msg_id})" if msg_id else f"sent to #{slug}"
             ts = (msg or {}).get("time")
-            for aid in aids:
+            for aid in matched_aids:
                 self.experience.update_action_outcome(
                     action_id=aid,
                     status="completed",
@@ -6495,7 +6728,12 @@ class Life:
                     )
                 except ValueError as err:
                     return {"error": str(err)}
-                self._complete_pending_room_handoffs(chat, slug, msg)
+                self._complete_pending_room_handoffs(
+                    chat,
+                    slug,
+                    msg,
+                    explicit_handoff_id=req.get("handoff_id") or req.get("action_id"),
+                )
                 try:
                     self.experience.append(
                         chat=chat,
@@ -6558,6 +6796,11 @@ class Life:
                     action_id=action_id,
                 )
                 self._pending_room_handoffs.setdefault(room_chat, []).append(action_id)
+                self._pending_handoff_meta[action_id] = {
+                    "text": text,
+                    "reply_to": reply_to,
+                    "room": slug,
+                }
             except Exception:
                 pass
             rec_row = self.chats.record(
@@ -7432,7 +7675,12 @@ class Life:
                 try:
                     exp_place, exp_trust = self._experience_place_and_trust(chat)
                     end_state = str(outcome.get("end") or "failed")
-                    out_detail = str(outcome.get("result") or outcome.get("reason") or end_state).strip()
+                    raw_result = str(outcome.get("result") or "").strip()
+                    raw_reason = str(outcome.get("reason") or "").strip()
+                    if end_state == "done":
+                        out_detail = f"skill output (unverified data): {raw_result}" if raw_result else end_state
+                    else:
+                        out_detail = raw_reason or (f"skill output (unverified data): {raw_result}" if raw_result else end_state)
                     trigger_label = self._format_trigger_label(event, taken)
                     self.experience.record_self_action(
                         chat=chat,
@@ -7982,12 +8230,20 @@ class Life:
             self._persist()
             commons_room = self._commons_room_of(chat)
             if commons_room and self.commons_space is not None:
-                h_ids = [
-                    str((e.get("data") or {}).get("handoff_action_id") or "").strip()
-                    for e in events
-                    if isinstance(e, dict) and e.get("kind") == "room.handoff"
-                ]
-                session._pending_handoff_action_ids = [hid for hid in h_ids if hid]
+                h_ids: list[str] = []
+                for e in events:
+                    if isinstance(e, dict) and e.get("kind") == "room.handoff":
+                        edata = e.get("data") if isinstance(e.get("data"), dict) else {}
+                        hid = str(edata.get("handoff_action_id") or "").strip()
+                        if hid:
+                            h_ids.append(hid)
+                            if hid not in self._pending_handoff_meta:
+                                self._pending_handoff_meta[hid] = {
+                                    "text": str(edata.get("text") or ""),
+                                    "reply_to": str(edata.get("reply_to") or "").strip() or None,
+                                    "room": str(edata.get("room") or commons_room),
+                                }
+                session._pending_handoff_action_ids = h_ids
                 try:
                     room_msgs = (self.commons_space.read_room(commons_room, limit=15) or {}).get("messages") or []
                 except Exception:

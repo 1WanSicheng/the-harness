@@ -179,6 +179,7 @@ _LIFE_TOOL_METADATA: dict[str, tuple[str, dict]] = {
             "properties": {
                 "text": {"type": "string", "description": "Message text to send to this conversation."},
                 "reply_to": {"type": "string", "description": "Optional target message ID to reply to (in Commons rooms)."},
+                "handoff_id": {"type": "string", "description": "Optional handoff ID delivered by this message."},
                 "force": {"type": "boolean", "description": "Optional: send even if new messages arrived in a Commons room while drafting."},
             },
             "required": ["text"],
@@ -198,16 +199,17 @@ _LIFE_TOOL_METADATA: dict[str, tuple[str, dict]] = {
                 "title": {"type": "string", "description": "Room title."},
                 "text": {"type": "string", "description": "Message text (send; use reply_to)."},
                 "reply_to": {"type": "string", "description": "Reply target ID."},
-                "force": {"type": "boolean", "description": "Bypass stale check."},
-                "message_id": {"type": "string", "description": "Target message ID (react)."},
-                "target_seq": {"type": "integer", "description": "Target seq (react)."},
+                "handoff_id": {"type": "string", "description": "Handoff ID."},
+                "force": {"type": "boolean", "description": "Bypass stale."},
+                "message_id": {"type": "string", "description": "Message ID (react)."},
+                "target_seq": {"type": "integer", "description": "Seq (react)."},
                 "reaction": {"type": "string", "description": "Reaction glyph."},
                 "limit": {"type": "integer", "description": "Message limit."},
                 "path": {"type": "string", "description": "Shared file path."},
                 "prefix": {"type": "string", "description": "Folder prefix."},
-                "content": {"type": "string", "description": "UTF-8 body (write_file)."},
+                "content": {"type": "string", "description": "Body (write_file)."},
                 "append": {"type": "boolean", "description": "Append mode."},
-                "expected_sha": {"type": "string", "description": "Required sha256 to overwrite existing file."},
+                "expected_sha": {"type": "string", "description": "Required sha256 for overwrite."},
             },
             "required": ["op"],
             "additionalProperties": False,
@@ -1378,7 +1380,7 @@ class Session:
             lines.append("- Delegate to sub-agents (delegate(...)) only for genuinely parallel or isolated long-running work.")
         python_tool_specs: list[tuple[str, str]] = [
             ("state", "- life.state() -> live runtime state SSOT (proactive_mode, learning_mode, places, tree, intentions, skills, budget, presence)"),
-            ("send", '- life.send(text="...") -> explicitly send a message to this conversation during an autonomous wake'),
+            ("send", '- life.send(text="...", reply_to=None, handoff_id=None) -> explicitly send a message to this conversation during an autonomous wake'),
             ("react", '- life.react(reaction="👌", target_seq=None) -> attach a lightweight reaction onto a message here'),
             ("set_presence", '- life.set_presence(text="...") -> update or clear your peripheral ambient status (never posts to chat)'),
             ("end_turn_silent", '- life.end_turn_silent(reason="") -> end an autonomous turn silently without sending a visible reply'),
@@ -1404,7 +1406,7 @@ class Session:
             ),
             ("norm", '- life.norm(op="set|lift|list", place=None, rule="", mode="no_autonomous_write", action="deny", effects=None, id=None)'),
             ("calendar", '- life.calendar(op="list|add|update|remove", title=None, at=None, until=None, kind=None, repeat=None, mine=False, note="", id=None, days=7)'),
-            ("commons", '- life.commons(op="rooms|read|send|react|create_room|files|read_file|write_file|delete_file", room="lounge", text="", reply_to=None, path="", content="", append=False, expected_sha=None, message_id=None, reaction="")  # private send hands off to room seat; overwrite needs expected_sha or append=True'),
+            ("commons", '- life.commons(op="rooms|read|send|react|create_room|files|read_file|write_file|delete_file", room="lounge", text="", reply_to=None, handoff_id=None, path="", content="", append=False, expected_sha=None, message_id=None, reaction="")  # private send hands off to room seat; overwrite needs expected_sha or append=True'),
             ("feeds", '- life.feeds(op="list|subscribe|unsubscribe|read|poll", url=None, title="", id=None, limit=20)'),
             ("showcase", '- life.showcase(op="list|publish|read|remove", title="", content=None, path=None, name=None, summary="", id=None)'),
             ("persona", '- life.persona(name=None, soul=None, mode="append") -> update Ghost Bot name or SOUL.md (mode="append"|"replace", owner in main chat only)'),
@@ -1661,10 +1663,12 @@ class Session:
                 continue
 
             if name == "send":
-                def _call_send(text="", reply_to=None, force=False, _fn=fn):
+                def _call_send(text="", reply_to=None, handoff_id=None, force=False, _fn=fn):
                     payload = {"text": text}
                     if reply_to is not None:
                         payload["reply_to"] = reply_to
+                    if handoff_id is not None:
+                        payload["handoff_id"] = handoff_id
                     if force:
                         payload["force"] = True
                     res = _fn(payload)
@@ -2910,8 +2914,11 @@ class Session:
                     h_text = str(h_data.get("text") or "").strip()
                     h_room = str(h_data.get("room") or "").strip()
                     h_reply = str(h_data.get("reply_to") or "").strip()
+                    h_id = str(h_data.get("handoff_action_id") or "").strip()
                     h_at = str(handoff.get("at") or "").strip()
                     meta_bits = []
+                    if h_id:
+                        meta_bits.append(f"id={h_id}")
                     if h_room:
                         meta_bits.append(f"room=#{h_room}")
                     if h_reply:
@@ -2919,7 +2926,14 @@ class Session:
                     if h_at:
                         meta_bits.append(f"at={h_at}")
                     suffix = f" ({', '.join(meta_bits)})" if meta_bits else ""
-                    blocks.append(f"[from your private workspace · handoff]{suffix} {h_text}".strip())
+                    line = f"[from your private workspace · handoff]{suffix} {h_text}".strip()
+                    if h_id:
+                        line += (
+                            f"\n(When posting this update, pass handoff_id={h_id!r} on send/commons — "
+                            "if split across multiple messages, pass it on the final one; "
+                            "do not write the raw ID into the visible message text.)"
+                        )
+                    blocks.append(line)
                 if summary:
                     blocks.append(str(summary))
                 if isinstance(extra_context, dict):
