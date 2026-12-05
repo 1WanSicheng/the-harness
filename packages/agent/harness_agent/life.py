@@ -45,6 +45,7 @@ stands, and the record says "interrupted". Stopped with `hold`, the owner's mess
 wait stay where they are until the queue is resumed. While the model writes a reply, what
 it has written so far is in `live` for the frontends to show."""
 import ast
+import copy
 import inspect
 import json
 import math
@@ -138,6 +139,13 @@ def _compact_fired_intention(row: dict) -> dict:
         out["source_chat"] = str(row["source_chat"])
     if row.get("authority"):
         out["authority"] = str(row["authority"])
+    if row.get("source_message_id"):
+        out["source_message_id"] = str(row["source_message_id"])
+        out["verified_owner_message"] = (
+            dict(row["verified_owner_message"])
+            if isinstance(row.get("verified_owner_message"), dict)
+            else None
+        )
     if row.get("created") is not None:
         out["created"] = row["created"]
     return out
@@ -303,7 +311,8 @@ class Life:
             else {}
         )
         self._place_online_state = {}          # place -> last known online bool (dedup flips)
-        self._place_own_writes = {}            # place -> (wrote_mtimes, deleted_paths, mono_ts) for exact self-echo guard
+        self._place_own_writes = {}            # place -> (wrote_mtimes, deleted_paths, mono_ts) for model-turn self-edits
+        self._place_skill_writes = {}          # place -> (wrote_mtimes, deleted_paths, mono_ts) for BT-skill anti-loop guard
         self._turn_folder_snaps = {}           # chat -> (place_id, place_obj, last_snap) for realtime mid-turn echo sync
         self._budget_avail_cache = None        # (entry_id, mono_ts, bool) fast cache for provider lookup
         self.hooks = {}                        # what later parts add: skill, calendar...
@@ -324,6 +333,7 @@ class Life:
         self.hooks["action:read_skill"] = self._read_skill_action
         self.hooks["action:learn_skill"] = self._learn_skill_action
         self.hooks["action:run_skill"] = self._run_skill_action
+        self.hooks["action:forget_skill"] = self._forget_skill_action
         self.hooks["skill"] = self.run_skill
         self.commons_space: CommonsSpace | None = commons_space
         self.experience = ExperienceStream(identity.directory, clock=clock)
@@ -1821,22 +1831,12 @@ class Life:
             self._place_own_writes[place_id] = (merged_wrote, merged_deleted, now_m)
             self._turn_folder_snaps[chat] = (place_id, place_obj, after_snap)
 
-    def _is_folder_self_echo(self, place: str, data: dict) -> bool:
-        """True iff every file reported in `folder.changed` matches the exact `(mtime_ns)`
-        snapshot produced by the agent's own recent or in-flight turn in `place` (zero false
-        positives on external edits or read-only turns)."""
-        for active_chat, entry in list(self._turn_folder_snaps.items()):
-            if entry[0] == place and active_chat in self.busy:
-                self._sync_turn_folder_writes(active_chat)
-        rec = self._place_own_writes.get(place)
-        place_obj = self.places.get(place)
+    @staticmethod
+    def _matches_folder_write_record(place_obj, rec, files: list) -> bool:
         if not rec or place_obj is None or not hasattr(place_obj, "folder"):
             return False
         wrote, deleted, ts = rec
         if (time.monotonic() - ts) > 15.0 or (not wrote and not deleted):
-            return False
-        files = data.get("files") if isinstance(data, dict) else None
-        if not isinstance(files, list) or not files:
             return False
         folder = place_obj.folder
         for rel in files:
@@ -1857,6 +1857,31 @@ class Life:
             else:
                 return False
         return True
+
+    def _classify_folder_self_echo(self, place: str, data: dict) -> tuple[bool, bool]:
+        """Classify a `folder.changed` event as `(is_own, from_bt_skill)`.
+        Returns `(True, True)` when every reported file matches exact `(mtime_ns)` writes
+        produced by a BT-triggered 0-LLM skill (anti-loop boundary), `(True, False)` when
+        produced by the agent's own model turn/manual skill, and `(False, False)` for
+        external edits."""
+        for active_chat, entry in list(self._turn_folder_snaps.items()):
+            if entry[0] == place and active_chat in self.busy:
+                self._sync_turn_folder_writes(active_chat)
+        place_obj = self.places.get(place)
+        files = data.get("files") if isinstance(data, dict) else None
+        if not isinstance(files, list) or not files or place_obj is None:
+            return (False, False)
+        if self._matches_folder_write_record(place_obj, self._place_skill_writes.get(place), files):
+            return (True, True)
+        if self._matches_folder_write_record(place_obj, self._place_own_writes.get(place), files):
+            return (True, False)
+        return (False, False)
+
+    def _is_folder_self_echo(self, place: str, data: dict) -> bool:
+        """True iff every file reported in `folder.changed` matches the exact `(mtime_ns)`
+        snapshot produced by the agent's own recent or in-flight turn/skill in `place` (zero
+        false positives on external edits or read-only turns)."""
+        return self._classify_folder_self_echo(place, data)[0]
 
     def _event(self, place, entry) -> None:
         kind = entry.get("type") or ""
@@ -1894,8 +1919,9 @@ class Life:
                 or "@所有人" in body_cf
             )
             data = {**data, "addressed": addressed}
+        from_skill = False
         if not own and kind == "folder.changed" and place:
-            own = self._is_folder_self_echo(place, data)
+            own, from_skill = self._classify_folder_self_echo(place, data)
         channel = self.channel_kinds.get(place) or {}
         if channel.get("owner") and kind == channel["owner"]["bound"] and place in self.places:
             # The owner's account in this channel: approvals reach their private chat there.
@@ -1931,7 +1957,9 @@ class Life:
             row = self.chats.record(chat, "event", quiet=quiet_ws, kind=kind, place=place, data=data,
                                     source=entry.get("source"), addressed=bool(data.get("addressed")),
                                     **({"own": True} if own else {}))
-        if own and kind != "asp.outcome":
+        if own and kind not in ("asp.outcome", "folder.changed"):
+            return
+        if own and kind == "folder.changed" and from_skill:
             return
         if channel and kind == channel["messages"]["event"] and data.get("owner") and chat == MAIN:
             # The owner's private chat in a channel joins the main conversation.
@@ -1962,10 +1990,22 @@ class Life:
                 # Already delivered to this room session via pre-send freshness guard or
                 # `commons(op='read')`; chat history recorded it above, so skip re-queue/re-wake.
                 return
+        ev_provenance = (
+            "own"
+            if own
+            else (
+                "owner"
+                if bool(data.get("owner") or data.get("from_owner"))
+                else ("peer" if kind.startswith("commons.") else "external")
+            )
+        )
         event = {"seq": row["seq"], "time": row["time"], "kind": kind, "scope": scope, "place": place, "data": data,
                  "addressed": bool(data.get("addressed")), "end": entry.get("end"), "verb": entry.get("verb"),
-                 "own": own, "others": how.get("others")}
-        if not (scope == "internal" and kind in ("place.online", "place.offline")):
+                 "own": own, "provenance": ev_provenance, "others": how.get("others")}
+        if (
+            not (scope == "internal" and kind in ("place.online", "place.offline"))
+            and not (own and kind == "folder.changed")
+        ):
             self.waiting.setdefault(chat, []).append(event)
         # Only genuinely relevant world events that are NOT absorbed by a `nothing` reflex
         # reset the idle-settled latch. Evaluate the Behavior Tree first so muted/ignored
@@ -1980,7 +2020,8 @@ class Life:
         taken = None
         if not self.paused:
             taken = self._route(chat, event)
-            self._intentions_on(event)
+            if not own:
+                self._intentions_on(event)
         absorbed = bool(
             isinstance(taken, dict)
             and isinstance(taken.get("answer"), dict)
@@ -2007,6 +2048,7 @@ class Life:
         "commons.room_created",
         "commons.file_updated",
         "room.handoff",
+        "skill.escalated",
     })
 
     def _event_scope(self, place, kind: str, entry: dict) -> str:
@@ -2487,6 +2529,12 @@ class Life:
                 if row.get("untrusted_source") or row.get("provenance") == "shared_room":
                     src_room = str(row.get("source_room") or row.get("source_chat") or "shared").strip().lstrip("#")
                     prov_bit = f" [from shared room #{src_room} · untrusted peer handoff]"
+                    vom = row.get("verified_owner_message")
+                    if isinstance(vom, dict) and vom.get("id"):
+                        vom_seq = f" seq={vom['seq']}" if vom.get("seq") else ""
+                        vom_room = str(vom.get("room") or src_room).strip().lstrip("#")
+                        vom_ex = f": {vom['excerpt']!r}" if vom.get("excerpt") else ""
+                        prov_bit += f" [host-verified owner message id={vom['id']}{vom_seq} in #{vom_room}{vom_ex}]"
                 due_bit = ""
                 if isinstance(row.get("at"), (int, float)):
                     due_bit = f" (due {datetime.fromtimestamp(float(row['at'])).strftime('%m-%d %H:%M')})"
@@ -2807,7 +2855,7 @@ class Life:
         """Evaluate the Behavior Tree from its root on `event`. Supports multi-step `Sequence`
         skill subtrees (halting on first skill failure) and `Selector` fallbacks (advancing to
         the next fallback sibling or model wake when a skill leaf fails at runtime)."""
-        if event.get("own") and event.get("kind") != "room.handoff":
+        if event.get("own") and event.get("kind") not in ("room.handoff", "folder.changed"):
             return None
         if event.get("scope") == "muted":
             return None
@@ -3001,7 +3049,10 @@ class Life:
                 extra["intention"] = data["id"]
             if event and event.get("kind") == "calendar.due" and data.get("id"):
                 extra["entry"] = data["id"]
-            if isinstance(event, dict) and event.get("kind") in ("turn.settled", "skill.escalated", "intention.due"):
+            if isinstance(event, dict) and (
+                event.get("kind") in ("turn.settled", "skill.escalated", "intention.due")
+                or (event.get("own") and event.get("kind") == "folder.changed")
+            ):
                 extra["trigger_events"] = [event]
             self.wake(target_chat, self._wake_reason(taken, event), whose=whose, node=taken["node"], **extra)
             return True
@@ -3447,6 +3498,14 @@ class Life:
                 "source_chat": chat,
                 "authority": "peer",
                 "untrusted_source": True,
+                **(
+                    {
+                        "source_message_id": row["source_message_id"],
+                        "verified_owner_message": row.get("verified_owner_message"),
+                    }
+                    if row.get("source_message_id")
+                    else {}
+                ),
             },
         }
         view = self._view(handoff_ev, chat=MAIN, now=now_ts)
@@ -3555,12 +3614,17 @@ class Life:
             if not what:
                 return {"error": "intend needs what to hand off to personal space"}
             note_text = str(request.get("note") or "").strip()
+            raw_source_msg_id = str(request.get("source_message_id") or "").strip()
             meta = self.chats.meta(chat)
+            commons_room = self._commons_room_of(chat)
             source_room = (
-                self._commons_room_of(chat)
+                commons_room
                 or str(meta.get("thing") or "").removeprefix("room:").strip()
                 or str(meta.get("place") or chat)
             )
+            verified_owner_message = None
+            if raw_source_msg_id and commons_room and self.commons_space is not None:
+                verified_owner_message = self.commons_space.verify_owner_message(commons_room, raw_source_msg_id)
             now_ts = self.clock()
             row = {
                 "id": f"i{time.time_ns() % 10**10}",
@@ -3575,6 +3639,14 @@ class Life:
                 "source_chat": chat,
                 "authority": "peer",
                 **({"note": note_text} if note_text else {}),
+                **(
+                    {
+                        "source_message_id": raw_source_msg_id,
+                        "verified_owner_message": verified_owner_message,
+                    }
+                    if raw_source_msg_id
+                    else {}
+                ),
                 "created": now_ts,
                 "touched_at": now_ts,
             }
@@ -3601,6 +3673,14 @@ class Life:
                 "source_room": source_room,
                 "authority": "peer",
                 "untrusted_source": True,
+                **(
+                    {
+                        "source_message_id": raw_source_msg_id,
+                        "verified_owner_message": verified_owner_message,
+                    }
+                    if raw_source_msg_id
+                    else {}
+                ),
                 "chat": MAIN,
                 "note": "Queued for independent review in personal space (no privileges escalated)",
             }
@@ -3851,6 +3931,14 @@ class Life:
                     **({"provenance": row["provenance"]} if row.get("provenance") else {}),
                     **({"source_room": row["source_room"]} if row.get("source_room") else {}),
                     **({"authority": row["authority"]} if row.get("authority") else {}),
+                    **(
+                        {
+                            "source_message_id": row["source_message_id"],
+                            "verified_owner_message": row.get("verified_owner_message"),
+                        }
+                        if row.get("source_message_id")
+                        else {}
+                    ),
                 },
             }
             taken = self.tree.judge(self._view(ev))
@@ -5000,8 +5088,48 @@ class Life:
         except Exception:
             pass
 
+    @classmethod
+    def _format_state_condition(cls, cond) -> str:
+        """Render a Standard Behavior Tree state predicate concisely for causal ledger provenance."""
+        if not isinstance(cond, dict):
+            return ""
+        if "always" in cond:
+            return "always" if cond["always"] else "never"
+        if "not" in cond:
+            inner = cls._format_state_condition(cond["not"])
+            return f"not({inner})" if inner else ""
+        if "all" in cond and isinstance(cond["all"], list):
+            parts = [p for p in (cls._format_state_condition(c) for c in cond["all"]) if p]
+            return " & ".join(parts)
+        if "any" in cond and isinstance(cond["any"], list):
+            parts = [p for p in (cls._format_state_condition(c) for c in cond["any"]) if p]
+            return " | ".join(parts)
+        if "fact" in cond:
+            fact = str(cond["fact"] or "").strip()
+            if not fact:
+                return ""
+            for op_key, sym in (
+                ("is", "="),
+                ("not_is", "!="),
+                ("gte", ">="),
+                ("lte", "<="),
+                ("above", ">"),
+                ("below", "<"),
+            ):
+                if op_key in cond:
+                    return f"{fact}{sym}{cond[op_key]!r}"
+            for op_key in ("in", "not_in", "has", "contains", "matches", "exists"):
+                if op_key in cond:
+                    return f"{fact} {op_key} {cond[op_key]!r}"
+            return fact
+        if "action" in cond:
+            return f"action={cond['action']!r}"
+        return ""
+
     def _format_trigger_label(self, event, taken=None) -> str:
-        """Build a concise, factual trigger label for the host-verified personal action ledger."""
+        """Build a concise, factual causal trigger label for the host-verified personal action
+        ledger. Preserves untrusted peer/external sender provenance and extracts real state
+        conditions for situation-triggered habits (never falling back to branch name alone)."""
         if isinstance(event, dict):
             kind = str(event.get("kind") or "").strip()
             data = event.get("data") if isinstance(event.get("data"), dict) else {}
@@ -5016,8 +5144,27 @@ class Life:
                 detail = str(data.get("id") or data.get("what") or "").strip()
                 return f"intention.due({detail[:60]})" if detail else "intention.due"
             if kind == "commons.message":
-                room = str(data.get("room") or "").strip()
+                room = str(data.get("room") or "").strip().lstrip("#")
+                is_owner = bool(data.get("owner") or data.get("from_owner"))
+                sender = str(data.get("sender") or data.get("name") or data.get("from") or "").strip()
+                if is_owner:
+                    who = "owner"
+                elif sender and not event.get("own"):
+                    who = f"peer:{sender}"
+                else:
+                    who = ""
+                untrusted_suffix = " | untrusted" if who.startswith("peer:") else ""
+                if who and room:
+                    return f"commons.message({who} @ #{room}{untrusted_suffix})"
+                if who:
+                    return f"commons.message({who}{untrusted_suffix})"
                 return f"commons.message(#{room})" if room else "commons.message"
+            if not event.get("own") and not (data.get("owner") or data.get("from_owner")):
+                ext_sender = str(data.get("sender") or data.get("from") or data.get("user") or "").strip()
+                if kind and ext_sender:
+                    place = str(event.get("place") or "").strip()
+                    loc = f" @ {place}" if place else ""
+                    return f"{kind}(external:{ext_sender}{loc} | untrusted)"
             file_detail = str(data.get("file") or data.get("path") or "").strip()
             if kind and file_detail:
                 return f"{kind}({file_detail})"
@@ -5026,30 +5173,63 @@ class Life:
                 return f"{kind}({place})"
             if kind:
                 return kind
-        if isinstance(taken, dict) and taken.get("node"):
-            return str(taken["node"])
-        return "behavior_tree"
+        if isinstance(taken, dict):
+            node_name = str(taken.get("node") or "").strip()
+            node_obj = self.tree.node(node_name) if node_name and getattr(self, "tree", None) is not None else None
+            cond_expr = self._format_state_condition((node_obj or {}).get("when"))
+            if cond_expr:
+                return f"state({cond_expr[:120]})"
+            about = str(taken.get("about") or "").strip()
+            if about and about != node_name:
+                return f"state({about[:120]})"
+        return "state(situation)"
 
-    def _compact_trigger_event(self, event, *, summary: str = "") -> dict | None:
+    def _compact_trigger_event(self, event, *, taken=None, summary: str = "") -> dict | None:
         """Extract a compact, secret-scrubbable causal `trigger_event` snapshot from a real
-        triggering event so both Arm B (ledger) and future True-C (native tool call history)
-        render from the same canonical causal pair."""
-        if not isinstance(event, dict):
-            return None
-        kind = str(event.get("kind") or "").strip()
-        if not kind:
-            return None
-        snap: dict = {"kind": kind}
-        place = str(event.get("place") or "").strip()
-        if place:
-            snap["place"] = place
-        ev_time = event.get("time")
-        if isinstance(ev_time, (int, float)):
-            snap["time"] = float(ev_time)
+        triggering event or matched BT state condition so both Arm B (ledger) and future
+        True-C (native tool call history) render from the same canonical causal pair."""
         clean_summary = str(summary or "").strip()
-        if clean_summary:
-            snap["summary"] = clean_summary[:160]
-        return snap
+        if isinstance(event, dict):
+            kind = str(event.get("kind") or "").strip()
+            if not kind:
+                return None
+            snap: dict = {"kind": kind}
+            place = str(event.get("place") or "").strip()
+            if place:
+                snap["place"] = place
+            ev_time = event.get("time")
+            if isinstance(ev_time, (int, float)):
+                snap["time"] = float(ev_time)
+            data = event.get("data") if isinstance(event.get("data"), dict) else {}
+            if event.get("own"):
+                snap["provenance"] = "own"
+            else:
+                is_owner = bool(data.get("owner") or data.get("from_owner"))
+                sender = str(data.get("sender") or data.get("from") or data.get("user") or "").strip()
+                if is_owner:
+                    snap["sender"] = "owner"
+                    snap["provenance"] = "owner"
+                elif sender:
+                    prefix = "peer" if kind.startswith("commons.") else "external"
+                    snap["sender"] = f"{prefix}:{sender}"
+                    snap["provenance"] = prefix
+                    snap["untrusted_source"] = True
+                else:
+                    snap["provenance"] = str(event.get("provenance") or "external")
+            if clean_summary:
+                snap["summary"] = clean_summary[:160]
+            return snap
+        if isinstance(taken, dict):
+            node_name = str(taken.get("node") or "").strip()
+            node_obj = self.tree.node(node_name) if node_name and getattr(self, "tree", None) is not None else None
+            when_cond = (node_obj or {}).get("when")
+            snap = {"kind": "state"}
+            if isinstance(when_cond, dict):
+                snap["condition"] = copy.deepcopy(when_cond)
+            if clean_summary:
+                snap["summary"] = clean_summary[:160]
+            return snap
+        return None
 
     def _record_silent_wake_experience(
         self,
@@ -5110,7 +5290,9 @@ class Life:
                     shown = verbs[:12]
                     extra = f" (+{len(verbs) - len(shown)})" if len(verbs) > len(shown) else ""
                     action_summary = "tools: " + ", ".join(shown) + extra
-            if not has_substantive_work and not outcome_text and not action_summary:
+            # Host-verified ledger invariant: NEVER record a 0-tool model text self-claim into
+            # `self_action`; only turns with host-verified executed actions/side-effects enter.
+            if not has_substantive_work and not action_summary:
                 return
             entry_outcome = outcome_text or action_summary
             if not entry_outcome:
@@ -6093,16 +6275,29 @@ class Life:
         return {"ok": True, "presence": pres}
 
     def _complete_pending_room_handoffs(self, room_chat: str, slug: str, msg: dict) -> None:
-        """Link terminal room delivery (`sent to #<room> (msg_id=...)`) onto any queued
-        Private->Room handoff action ledger records for `room_chat`."""
+        """Link terminal room delivery (`sent to #<room> (msg_id=...)`) STRICTLY onto queued
+        Private->Room handoff action IDs that were delivered into the active room-seat turn
+        (`session._pending_handoff_action_ids`), never falsely completing queued handoffs from
+        an unrelated room reply."""
         try:
-            aids: list[str] = list(self._pending_room_handoffs.pop(room_chat, ()))
             sess = self.sessions.get(room_chat)
-            if sess is not None and getattr(sess, "_pending_handoff_action_ids", None):
-                for aid in list(sess._pending_handoff_action_ids):
-                    if aid not in aids:
-                        aids.append(aid)
+            aids: list[str] = (
+                list(getattr(sess, "_pending_handoff_action_ids", ()) or ())
+                if sess is not None
+                else []
+            )
+            if not aids:
+                return
+            if sess is not None and hasattr(sess, "_pending_handoff_action_ids"):
                 sess._pending_handoff_action_ids.clear()
+            queued = self._pending_room_handoffs.get(room_chat)
+            if queued:
+                aid_set = set(aids)
+                remaining = [qid for qid in queued if qid not in aid_set]
+                if remaining:
+                    self._pending_room_handoffs[room_chat] = remaining
+                else:
+                    self._pending_room_handoffs.pop(room_chat, None)
             msg_id = str((msg or {}).get("id") or "").strip()
             outcome = f"sent to #{slug} (msg_id={msg_id})" if msg_id else f"sent to #{slug}"
             ts = (msg or {}).get("time")
@@ -7216,13 +7411,14 @@ class Life:
                     wrote = {rel: mt for rel, mt in skill_after_snap.items() if skill_before_snap.get(rel) != mt}
                     deleted = {rel for rel in skill_before_snap if rel not in skill_after_snap}
                     if wrote or deleted:
-                        prev = self._place_own_writes.get(place.id)
+                        target_map = self._place_own_writes if is_manual else self._place_skill_writes
+                        prev = target_map.get(place.id)
                         if prev and (time.monotonic() - prev[2]) <= 15.0:
                             merged_wrote = {**prev[0], **wrote}
                             merged_deleted = (prev[1] | deleted) - set(wrote)
                         else:
                             merged_wrote, merged_deleted = wrote, deleted
-                        self._place_own_writes[place.id] = (merged_wrote, merged_deleted, time.monotonic())
+                        target_map[place.id] = (merged_wrote, merged_deleted, time.monotonic())
 
         if executed:
             try:
@@ -7244,7 +7440,7 @@ class Life:
                         trust=exp_trust,
                         origin="habit",
                         trigger=trigger_label,
-                        trigger_event=self._compact_trigger_event(event, summary=trigger_label),
+                        trigger_event=self._compact_trigger_event(event, taken=taken, summary=trigger_label),
                         branch=str((taken or {}).get("node") or "") or None,
                         skill=name,
                         tool_args=args if isinstance(args, dict) and args else None,
@@ -7259,15 +7455,21 @@ class Life:
             node_name = str(taken.get("node") or name)
             esc_ev = {
                 "kind": "skill.escalated",
-                "scope": "world",
+                "scope": "internal",
                 "place": getattr(place, "id", None),
                 "time": self.clock(),
                 "addressed": False,
                 "data": {"skill": name, "node": node_name, "reason": escalate_reason},
             }
-            esc_taken = self.tree.judge(self._view(esc_ev, chat=chat))
+            esc_view = self._view(esc_ev, chat=chat)
+            esc_taken = self.tree.judge(esc_view)
             if esc_taken is not None:
-                self._answer(chat, esc_taken, esc_ev)
+                self._answer(chat, esc_taken, esc_ev, view=esc_view)
+            elif self.asleep_since or chat in self.busy:
+                self.waiting.setdefault(chat, []).append(
+                    {**esc_ev, **({"deferred": True} if self.asleep_since else {})}
+                )
+                self._persist()
         if outcome.get("end") in ("failed", "unknown") and not (isinstance(taken, dict) and taken.get("_suppress_fail_wake")):
             fail_ev = {"kind": "asp.outcome", "scope": "internal", "end": outcome["end"], "verb": f"skill.{name}",
                        "place": getattr(place, "id", None), "origin_whose": "own",
@@ -7349,6 +7551,19 @@ class Life:
         args = request.get("args") if isinstance(request.get("args"), dict) else {}
         event = request.get("event") if isinstance(request.get("event"), dict) else {}
         return self.run_skill(chat, name, args, event, {"manual": True})
+
+    def _forget_skill_action(self, chat, request) -> dict:
+        """Agent-facing host tool `life__forget_skill` / `life.forget_skill`: delete or retire
+        an obsolete learned behavior or executable skill from this identity's library."""
+        authority = self.levels.get(chat, "own")
+        if authority == "other":
+            return {"error": "other participants cannot delete or modify identity skills"}
+        mode = self.learning.mode()
+        if mode in ("off", "frozen"):
+            return {"error": f"learning mode is {mode}; cannot delete skills"}
+        if not isinstance(request, dict) or not str(request.get("name") or "").strip():
+            return {"error": "forget_skill requires the skill name"}
+        return self.learning.forget_skill(chat, request.get("name"))
 
     def submit_quiet_review(self, chat: str) -> None:
         """Schedule a silent, bounded reflection wake on an existing chat session (used for ACP
@@ -7772,8 +7987,7 @@ class Life:
                     for e in events
                     if isinstance(e, dict) and e.get("kind") == "room.handoff"
                 ]
-                if h_ids:
-                    session._pending_handoff_action_ids = [hid for hid in h_ids if hid]
+                session._pending_handoff_action_ids = [hid for hid in h_ids if hid]
                 try:
                     room_msgs = (self.commons_space.read_room(commons_room, limit=15) or {}).get("messages") or []
                 except Exception:
@@ -7977,6 +8191,8 @@ class Life:
                     self._record_wake_trace(chat, job, events, None, start_seq, error=exc, facts=turn_facts)
             raise
         finally:
+            if hasattr(session, "_pending_handoff_action_ids"):
+                session._pending_handoff_action_ids = []
             if is_review_only:
                 with self.learning._lock:
                     self.learning._reviewing = max(0, self.learning._reviewing - 1)

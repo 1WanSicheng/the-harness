@@ -260,6 +260,16 @@ T_MIN_NODES: tuple[dict[str, Any], ...] = (
         "do": {"wake": {"whose": "own", "mode": "wake"}},
     },
     {
+        "name": "skill_escalated",
+        "parent": "awake_own",
+        "order": 150.0,
+        "kind": "leaf",
+        "invariant": "soft",
+        "about": "a behavior tree skill asked for model help -> wake on own budget",
+        "when": {"event": "skill.escalated"},
+        "do": {"wake": {"whose": "own", "mode": "wake"}},
+    },
+    {
         "name": "unhandled_world",
         "parent": "awake_own",
         "order": 500.0,
@@ -662,7 +672,7 @@ SEED_NODE_NAMES: frozenset[str] = frozenset(
 CANONICAL_CONTROL_NODES: dict[str, dict[str, Any]] = {
     n["name"]: _canonical_node_payload(n)
     for n in (*T_MIN_NODES, *EXT_LEARNING_NODES, *RULE_AUTONOMOUS_NODES, THOUGHT_MOMENTUM_NODE)
-    if n["name"] in ("active_idle", "thought_momentum", "quiet_review", "dreaming", "unhandled_world")
+    if n["name"] in ("active_idle", "thought_momentum", "quiet_review", "dreaming", "unhandled_world", "skill_escalated")
 }
 
 

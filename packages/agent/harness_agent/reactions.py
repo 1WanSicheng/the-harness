@@ -261,8 +261,10 @@ def check_condition(condition, depth=0) -> dict:
             raise ValueError("not takes one condition")
         return {"not": check_condition(condition["not"], depth + 1)}
     if "event" in keys:
-        if not keys <= {"event", "match", "place"}:
-            raise ValueError("an event condition is {event, match?, place?}")
+        if not keys <= {"event", "match", "place", "own"}:
+            raise ValueError("an event condition is {event, match?, place?, own?}")
+        if "own" in condition and not isinstance(condition["own"], bool):
+            raise ValueError("event.own must be boolean")
         kinds = condition["event"]
         if not (isinstance(kinds, str) or (isinstance(kinds, list) and kinds and all(isinstance(k, str) for k in kinds))):
             raise ValueError("event is a kind, a list of kinds, or *")
@@ -464,10 +466,26 @@ def holds(condition: dict, view: dict) -> bool:
         if condition.get("place") and event.get("place") != condition["place"]:
             return False
         data = event.get("data") or {}
-        for field_name, wanted in (condition.get("match") or {}).items():
-            # Host envelope `scope` is strictly trusted and NEVER read from untrusted event data.
+        match = condition.get("match") or {}
+        event_is_own = bool(event.get("own"))
+        # Explicit opt-in invariant for `own=True` events:
+        # An event branch that does NOT explicitly declare `own` (via top-level `own`,
+        # `match.own`, or `match.provenance`) matches only outside (`own=False`) events,
+        # preventing existing branches written for external changes from firing on the
+        # agent's own edits. Internal host handoffs (`room.handoff`) remain dispatched by `named`.
+        explicit_own = ("own" in condition) or ("own" in match) or ("provenance" in match)
+        if "own" in condition and event_is_own != bool(condition["own"]):
+            return False
+        if event_is_own and not explicit_own and event.get("kind") != "room.handoff":
+            return False
+        for field_name, wanted in match.items():
+            # Host envelope `scope`, `own`, and `provenance` are strictly trusted and NEVER read from untrusted event data.
             if field_name == "scope":
                 have = event.get("scope")
+            elif field_name == "own":
+                have = event_is_own
+            elif field_name == "provenance":
+                have = event.get("provenance") or ("own" if event_is_own else "external")
             else:
                 have = _value(data, field_name)
                 if have is None and field_name in ("addressed", "place", "by", "source"):
@@ -1302,9 +1320,31 @@ class Tree:
                 return any(_has_clause(item, target) for item in expr)
             return False
 
+        def _node_ever_in_git_history(node_name: str) -> bool:
+            if self.git is not None and self.git.is_repo():
+                from .tree_git import _run_git
+                proc = _run_git(
+                    self.repo_dir,
+                    "log",
+                    "-n",
+                    "1",
+                    "--format=%H",
+                    "--",
+                    f"nodes/{node_name}.json",
+                    check=False,
+                )
+                return bool(proc.returncode == 0 and (proc.stdout or "").strip())
+            return node_name in self._stats
+
         for name, canon in CANONICAL_CONTROL_NODES.items():
             cur = updated_map.get(name)
             if not isinstance(cur, dict):
+                if name == "skill_escalated":
+                    parent_name = canon.get("parent")
+                    if parent_name in updated_map and not _node_ever_in_git_history(name):
+                        clean = _canonical_node_payload(deepcopy(canon))
+                        updated_map[name] = clean
+                        changed.append(clean)
                 continue
             cand = deepcopy(cur)
             modified = False
