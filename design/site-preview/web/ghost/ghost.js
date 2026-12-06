@@ -161,17 +161,6 @@ ${postsSection(0)}${faqSection(1)}${ctaSection()}`,
 
   // B · Single full-width 24-hour demo, statement, Features, Posts, FAQ, Download.
   b: () => {
-    // One day of Ghost Bot: the film (film/), with the day's rail underneath. `from` is where a moment starts in it.
-    const day = [
-      {at: 8.5, time: '08:30', from: 0, title: L('Says hello first', '它先开口'), line: L('You open the app, and it speaks first.', '你刚打开 app，它就先来打招呼。')},
-      {at: 11.5, time: '11:30', from: 8.3, title: L('Finds its own work', '自己找事做'), line: L('CI is red, so it fixes the test. It asks only before it publishes as you.', 'CI 挂了，它自己去修好；要用你的名义发布，才来问你。')},
-      {at: 15, time: '15:00', from: 19.7, title: L('Makes its own plans', '自己排日程'), line: L('It books its own time between your meetings.', '在你的日程之间，给自己排上要做的事。')},
-      {at: 20, time: '20:00', from: 23.8, title: L('Teaches itself', '自己学习'), line: L('It writes a skill, and tests it before using it.', '写出一个新技能，自己测试通过才用。')},
-      {at: 2, time: '02:00', from: 28.4, title: L('Grows a reflex', '长成本能'), line: L('CI fails 14 times that night. The behavior tree handles every one, with no model calls.', '这一夜 CI 失败 14 次，全由行为树处理，没有调用一次模型。')},
-    ];
-    const bands = [[8.3, 8.9, 'you'], [11.2, 12.1, 'own'], [13, 13.4, 'you'], [17.5, 18, 'you'], [19.8, 21.2, 'own'], [1.6, 3, 'own']];
-    const ticks = [10.9, 11.6, 12.2, 14.1, 15, 15.05, 16.3, 16.9, 18.4, 22.5, 23.1];
-    const pos = h => `${(((h - 6 + 24) % 24) / 24 * 100).toFixed(2)}%`;
     const features = [
       [L('Always On', '一直在线'), L('Handles events as they happen and uses open time to learn or follow up—no prompts or fixed cron scripts required.', '事件来了自己处理，空闲时自己安排学习与推进，不等指令也不用定时脚本。')],
       [L('Keep Growing', '持续生长'), L('Solves a new situation once, then turns it into a zero-cost local reflex. Writes and self-tests its own skills from real work.', '新状况想通一次就长成本地反应；从真实工作里自己写技能、自己测，越用越快、越省。')],
@@ -189,17 +178,12 @@ ${postsSection(0)}${faqSection(1)}${ctaSection()}`,
       [L('Ghost Bot adds the rest', 'Ghost Bot 补上其余的'), L('When to wake, a memory, a calendar, and places to work, such as a browser.', '什么时候醒、记忆、日程，还有浏览器这样的工作环境。')],
     ];
     return `<div class="gb-b">
-<section class="hero" data-day><div class="mark" aria-hidden="true"><svg viewBox="0 0 64 64"><path fill-rule="evenodd" fill="currentColor" d="${soulPath}"/></svg></div>
+<section class="hero"><div class="mark" aria-hidden="true"><svg viewBox="0 0 64 64"><path fill-rule="evenodd" fill="currentColor" d="${soulPath}"/></svg></div>
 <h1 class="ar-h1">Ghost Bot</h1>
 <p class="ar-tagline">${L('<em>Stronger with every use</em>', '<em>越用越强</em>')}</p>
 <div class="hero-cta">${download()}</div>
 <p class="alt ar-meta">THE HARNESS AGENT · ${L('OPEN SOURCE · FREE', '开源 · 免费')}</p>
-<div class="demo-wrap">
-  <figure class="ar-panel window app-frame"><iframe data-day-film src="${root}film/${zh ? '?lang=zh' : ''}" title="${L('A day with Ghost Bot', 'Ghost Bot 的一天')}" tabindex="-1"></iframe></figure>
-  <div class="day-bar">${day.map((m, i) => `<div class="moment${i === 0 ? ' on' : ''}" data-moment="${i}" data-from="${m.from}" role="tabpanel" id="moment-${i}" aria-labelledby="moment-tab-${i}"${i === 0 ? '' : ' hidden'}><span class="when">${m.time}</span><h3 class="ar-h3">${m.title}</h3><p class="ar-copy">${m.line}</p></div>`).join('')}</div>
-  <div class="rail" role="tablist" aria-label="${L('A day with Ghost Bot', 'Ghost Bot 的一天')}"><div class="track" aria-hidden="true">${bands.map(([a, b, k]) => `<i class="band ${k}" style="left:${pos(a)};width:${(((b - a + 24) % 24) / 24 * 100).toFixed(2)}%"></i>`).join('')}${ticks.map(t => `<i class="tick" style="left:${pos(t)}"></i>`).join('')}<i class="night" style="left:${pos(23)};width:${(7 / 24 * 100).toFixed(2)}%"></i></div>${day.map((m, i) => `<button type="button" role="tab" id="moment-tab-${i}" aria-controls="moment-${i}" aria-selected="${i === 0}" tabindex="${i === 0 ? 0 : -1}" style="left:${pos(m.at)}" data-moment-tab="${i}"><span class="ar-meta">${m.time}</span><b>${m.title}</b><i class="fill" aria-hidden="true"></i></button>`).join('')}<div class="hours ar-meta" aria-hidden="true">${['06:00', '12:00', '18:00', '24:00', '06:00'].map(h => `<span>${h}</span>`).join('')}</div></div>
-  <p class="legend ar-meta" aria-hidden="true"><span class="you">${L('with you', '和你')}</span><span class="own">${L('its own', '自主时段')}</span><span class="tick">${L('reactions', '反应树')}</span><span class="night">${L('night', '夜间整理')}</span></p>
-</div></section>
+<div class="demo-wrap"><figure class="ar-panel window app-frame"><video data-stronger muted loop playsinline preload="metadata" poster="${root}demo/stronger.${zh ? 'zh' : 'en'}.jpg" aria-label="${L('Ghost Bot, stronger with every use', 'Ghost Bot，越用越强')}"><source src="${root}demo/stronger.${zh ? 'zh' : 'en'}.mp4" type="video/mp4"></video></figure></div></section>
 <section class="models"><p class="ar-meta">${L('WORKS WITH', '支持')}</p><ul>${[['claudecode', 'Claude Code'], ['codex', 'Codex'], ['gemini', 'Antigravity'], ['openrouter', 'OpenRouter'], ['openai', 'OpenAI'], ['claude', 'Anthropic'], ['deepseek', 'DeepSeek'], ['qwen', 'Qwen'], ['ollama', 'Ollama']].map(([k, n]) => `<li>${logo(k)}${n}</li>`).join('')}</ul></section>
 <section class="statement"><p class="ar-h2 life-title">${L("Ghost Bot is the world's first<br><em>Autonomous Agent.</em>", 'Ghost Bot 是世界上第一个<br><em>Autonomous Agent。</em>')}</p><a class="ar-link ar-link--accent" href="${href('posts/')}">${L('What is an autonomous agent?', '什么是 Autonomous Agent？')} <span>${arrow}</span></a></section>
 <section class="statement"><p class="ar-h2 life-title"><span class="muted">${L('Personal agents work for you.', 'Personal agent 为你做事。')}</span><br>${L('Ghost Bot has <em>a life of its own.</em>', 'Ghost Bot <em>有自己的生活。</em>')}</p><a class="ar-link ar-link--accent" href="${href('posts/')}">${L('What is an autonomous agent?', '什么是 Autonomous Agent？')} <span>${arrow}</span></a></section>
@@ -263,24 +247,14 @@ const tablist = (buttons, select) => buttons.forEach((tab, i) => {
 });
 const os = platforms.find(p => p.id === detectOS());
 document.querySelectorAll('[data-download]').forEach(a => { a.querySelector('.os').innerHTML = osIcon(os.logo); a.querySelector('[data-download-label]').textContent = L(`Download for ${os.name}`, `下载 ${os.name} 版`); });
-const dayEl = document.querySelector('[data-day]');
-if (dayEl) {
-  const tabs = [...dayEl.querySelectorAll('[data-moment-tab]')], panes = [...dayEl.querySelectorAll('[data-moment]')];
-  const film = dayEl.querySelector('[data-day-film]'), from = panes.map(p => +p.dataset.from), fills = tabs.map(t => t.querySelector('.fill'));
-  let current = 0;
-  const mark = i => {
-    current = i;
-    tabs.forEach((t, k) => { t.setAttribute('aria-selected', String(k === i)); t.tabIndex = k === i ? 0 : -1; fills[k].style.width = '0%'; });
-    panes.forEach((p, k) => { p.hidden = k !== i; p.classList.toggle('on', k === i); });
-  };
-  // The film says where it is; a tab sends it to the start of its moment.
-  addEventListener('message', e => {
-    if (e.source !== film.contentWindow || !e.data || typeof e.data.film !== 'number') return;
-    const {film: t, length} = e.data, i = from.findLastIndex(f => t >= f);
-    if (i !== current) mark(i);
-    fills[i].style.width = `${((t - from[i]) / ((from[i + 1] ?? length) - from[i]) * 100).toFixed(1)}%`;
-  });
-  tablist(tabs, i => { mark(i); film.contentWindow.postMessage({seek: from[i]}, location.origin); });
+// The short plays while it is on screen, from the start each time it comes into view.
+const stronger = document.querySelector('[data-stronger]');
+if (stronger) {
+  if (matchMedia('(prefers-reduced-motion: reduce)').matches) stronger.controls = true;
+  else new IntersectionObserver(([e]) => {
+    if (e.isIntersecting) { stronger.currentTime = 0; stronger.play().catch(() => { stronger.controls = true; }); }
+    else stronger.pause();
+  }, {threshold: 0.1}).observe(stronger);
 }
 const sceneTabs = [...document.querySelectorAll('button[data-scene]')];
 tablist(sceneTabs, index => { sceneTabs.forEach((t, i) => { t.setAttribute('aria-selected', String(i === index)); t.tabIndex = i === index ? 0 : -1; document.getElementById(`scene-${i}`).style.display = i === index ? '' : 'none'; }); });
