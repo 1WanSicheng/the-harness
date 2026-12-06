@@ -71,6 +71,10 @@
 .gb-b .life-title em{font-style:normal;color:var(--ar-accent)}
 .gb-b .statement .ar-link{display:inline-flex;justify-content:center}
 
+/* The short between the two statements, on its own 1920x1080 stage. */
+.gb-b .stronger{padding-block:0}
+.gb-b .stronger video{display:block;width:100%;aspect-ratio:16/9;background:#f1f2f5}
+
 /* Features: clean 2x3 grid. */
 .gb-b .features-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:18px 36px}
 .gb-b .features-grid .ar-record{padding:22px 0 26px}
