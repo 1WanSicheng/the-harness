@@ -21,42 +21,10 @@
 .gb-b .hero-cta .plain svg{width:18px;height:18px;display:block}
 .gb-b .alt{margin-top:16px}
 
-/* The film of a day, on a 1600x960 stage. */
-.gb-b .demo-wrap{margin-top:56px;text-align:left}
+/* The 10-second short, on its own 1920x1080 stage. */
+.gb-b .demo-wrap{margin-top:56px}
 .gb-b .app-frame{margin:0 10px 0 0;padding:0}
-.gb-b .app-frame iframe{display:block;width:100%;aspect-ratio:5/3;border:0;background:linear-gradient(#8ecbe0, #ffe3cb 58%, #8bb4bf 70%, #3d7482)}
-
-/* Caption bar + 24-hour rail directly beneath the full-width demo. */
-.gb-b .day-bar{margin:26px 10px 0 0;min-height:54px}
-.gb-b .moment{display:flex;align-items:baseline;justify-content:center;flex-wrap:wrap;gap:6px 16px;text-align:center}
-.gb-b .moment .when{font:500 13px/1 var(--ar-mono);color:var(--ar-accent);margin:0}
-.gb-b .moment .ar-h3{font-size:18px;margin:0;color:var(--ar-fg)}
-.gb-b .moment .ar-copy{font-size:15px;margin:0;color:var(--ar-muted)}
-.gb-b .moment[hidden]{display:none}
-.gb-b .moment.on{animation:gb-in .35s ease both}
-@keyframes gb-in{from{opacity:0;transform:translateY(4px)}}
-
-.gb-b .rail{position:relative;margin:34px 10px 0 0;padding-top:58px}
-.gb-b .rail .track{position:relative;height:28px;background:var(--ar-surface);overflow:hidden}
-.gb-b .rail .band{position:absolute;top:0;bottom:0}
-.gb-b .rail .band.you{background:color-mix(in srgb,var(--ar-fg) 18%,transparent)}
-.gb-b .rail .band.own{background:color-mix(in srgb,var(--ar-magenta) 30%,transparent);border-left:2px solid var(--ar-magenta)}
-.gb-b .rail .tick{position:absolute;top:7px;bottom:7px;width:2px;background:var(--ar-accent)}
-.gb-b .rail .night{position:absolute;top:0;bottom:0;background:repeating-linear-gradient(135deg,transparent 0 5px,color-mix(in srgb,var(--ar-fg) 8%,transparent) 5px 6px)}
-.gb-b .rail button{position:absolute;top:0;transform:translateX(-50%);display:flex;flex-direction:column;align-items:center;gap:2px;padding:0 0 10px;border:0;background:none;color:var(--ar-muted);font:inherit;cursor:pointer;white-space:nowrap}
-.gb-b .rail button b{font:500 13.5px var(--ar-display);color:var(--ar-muted)}
-.gb-b .rail button:after{content:'';position:absolute;left:50%;bottom:-34px;width:1px;height:34px;background:var(--ar-line)}
-.gb-b .rail button[aria-selected=true] b{color:var(--ar-fg)}
-.gb-b .rail button[aria-selected=true]:after{width:2px;background:var(--ar-magenta)}
-.gb-b .rail .fill{position:absolute;left:0;bottom:3px;height:2px;width:0;background:var(--ar-accent)}
-.gb-b .rail .hours{display:flex;justify-content:space-between;margin-top:8px}
-.gb-b .legend{display:flex;justify-content:center;gap:26px;margin:20px 0 0}
-.gb-b .legend span{display:inline-flex;align-items:center;gap:8px}
-.gb-b .legend span:before{content:'';width:14px;height:10px}
-.gb-b .legend .you:before{background:color-mix(in srgb,var(--ar-fg) 18%,transparent)}
-.gb-b .legend .own:before{background:color-mix(in srgb,var(--ar-magenta) 30%,transparent);border-left:2px solid var(--ar-magenta)}
-.gb-b .legend .tick:before{width:2px;background:var(--ar-accent)}
-.gb-b .legend .night:before{background:repeating-linear-gradient(135deg,transparent 0 3px,var(--ar-line) 3px 4px)}
+.gb-b .app-frame video{display:block;width:100%;aspect-ratio:16/9;background:#f1f2f5}
 
 /* Models strip. */
 .gb-b .models{padding-block:48px 20px;text-align:center}
@@ -70,10 +38,6 @@
 .gb-b .life-title .muted{color:var(--ar-muted)}
 .gb-b .life-title em{font-style:normal;color:var(--ar-accent)}
 .gb-b .statement .ar-link{display:inline-flex;justify-content:center}
-
-/* The short between the two statements, on its own 1920x1080 stage. */
-.gb-b .stronger{padding-block:0}
-.gb-b .stronger video{display:block;width:100%;aspect-ratio:16/9;background:#f1f2f5}
 
 /* Features: clean 2x3 grid. */
 .gb-b .features-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:18px 36px}
@@ -124,12 +88,9 @@
 
 @media(max-width:960px){
   .gb-b .features-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
-  .gb-b .rail button b{display:none}
-  .gb-b .legend{flex-wrap:wrap;gap:14px}
 }
 @media(max-width:700px){
   .gb-b .app-frame{margin-right:0}
-  .gb-b .day-bar,.gb-b .rail{margin-right:0}
   .gb-b .features-grid{grid-template-columns:1fr}
   .gb-b .how-map{grid-template-columns:repeat(2,minmax(0,1fr));gap:0 14px}
   .gb-b .how-node{padding:14px}
